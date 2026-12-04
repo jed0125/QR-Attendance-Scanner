@@ -1,0 +1,58 @@
+  {
+    "firestore": {
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
+    },
+    "hosting": {
+      "public": ".",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "node_modules/**",
+        "tests/**",
+        "apps-script/**",
+        "*.md",
+        "AUDIT.md",
+        "firestore.rules",
+        "firestore.indexes.json",
+        "*.log",
+        "docs/**",
+        "sql/**",
+        "tools/**",
+        "**/*.md",
+        "package.json",
+        "package-lock.json",
+        "VERIFY*",
+        "FINAL-CHECK*"
+      ],
+      "headers": [
+        {
+          "source": "**",
+          "headers": [
+            {
+              "key": "X-Content-Type-Options",
+              "value": "nosniff"
+            },
+            {
+              "key": "Referrer-Policy",
+              "value": "strict-origin-when-cross-origin"
+            },
+            {
+              "key": "X-Frame-Options",
+              "value": "DENY"
+            }
+          ]
+        },
+        {
+          "source": "**/*.@(html|js)",
+          "headers": [
+            {
+              "key": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        }
+      ]
+    }
+  }
+

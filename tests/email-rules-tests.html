@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Email Rules Tests</title>
+    <style>
+      body { font-family: monospace; padding: 20px; max-width: 900px; margin: 0 auto; }
+      .pass { color: #0F7A61; }
+      .fail { color: #9B1C1C; }
+      .test { margin: 8px 0; padding: 8px; border-left: 4px solid #C3CEDA; }
+      .test.pass { border-color: #0F7A61; background: #D8F2EA; }
+      .test.fail { border-color: #9B1C1C; background: #FBE0E0; }
+      h1 { font-size: 1.5rem; margin-bottom: 1rem; }
+      .summary { font-weight: bold; margin-top: 1rem; padding: 1rem; background: #F4F6F8; border-radius: 8px; }
+    </style>
+  </head>
+  <body>
+    <h1>Email Rules Tests</h1>
+    <div id="results"></div>
+    <div class="summary" id="summary"></div>
+    <script type="module">
+      import { needsEmail } from "../js/email-rules.js";
+
+      let passCount = 0;
+      let failCount = 0;
+
+      const nowMillis = 1700000000000;
+
+      function assert(condition, message) {
+        const div = document.createElement("div");
+        div.className = "test " + (condition ? "pass" : "fail");
+        div.textContent = (condition ? "\u2713 PASS: " : "\u2717 FAIL: ") + message;
+        document.getElementById("results").appendChild(div);
+        if (condition) passCount++; else failCount++;
+        return condition;
+      }
+
+      function notif(status, attempts, updatedAtMillis) {
+        const n = { status, attempts };
+        if (updatedAtMillis !== undefined) {
+          n.updatedAt = { toMillis: () => updatedAtMillis };
+        }
+        return n;
+      }
+
+      function attendance() {
+        return { studentId: "std-123", type: "time_in", logDay: 20000 };
+      }
+
+      // 1. Missing notification -> true
+      assert(needsEmail({ attendance: attendance(), notification: undefined, nowMillis }) === true, "Missing notification (undefined) -> true");
+      assert(needsEmail({ attendance: attendance(), notification: null, nowMillis }) === true, "Missing notification (null) -> true");
+
+      // 2. Sent status -> false
+      assert(needsEmail({ attendance: attendance(), notification: notif("sent", 1, nowMillis - 60000), nowMillis }) === false, "Status 'sent' -> false");
+      assert(needsEmail({ attendance: attendance(), notification: notif("sent", 0, nowMillis - 150000), nowMillis }) === false, "Status 'sent' even if stale -> false");
+
+      // 3. Skipped status -> false
+      assert(needsEmail({ attendance: attendance(), notification: notif("skipped", 1, nowMillis - 60000), nowMillis }) === false, "Status 'skipped' -> false");
+
+      // 4. Failed with attempts < 3 -> true
+      assert(needsEmail({ attendance: attendance(), notification: notif("failed", 0, nowMillis - 60000), nowMillis }) === true, "Status 'failed' attempts=0 -> true");
+      assert(needsEmail({ attendance: attendance(), notification: notif("failed", 1, nowMillis - 60000), nowMillis }) === true, "Status 'failed' attempts=1 -> true");
+      assert(needsEmail({ attendance: attendance(), notification: notif("failed", 2, nowMillis - 60000), nowMillis }) === true, "Status 'failed' attempts=2 -> true");
+
+      // 5. Failed with attempts >= 3 -> false
+      assert(needsEmail({ attendance: attendance(), notification: notif("failed", 3, nowMillis - 60000), nowMillis }) === false, "Status 'failed' attempts=3 -> false");
+      assert(needsEmail({ attendance: attendance(), notification: notif("failed", 4, nowMillis - 60000), nowMillis }) === false, "Status 'failed' attempts=4 -> false");
+
+      // 6. Sending fresh (<= 125000 ms) -> false
+      assert(needsEmail({ attendance: attendance(), notification: notif("sending", 1, nowMillis - 30000), nowMillis }) === false, "Status 'sending' 30s ago -> false");
+      assert(needsEmail({ attendance: attendance(), notification: notif("sending", 1, nowMillis - 125000), nowMillis }) === false, "Status 'sending' exactly 125000ms ago (boundary) -> false");
+
+      // 7. Sending stale (> 125000 ms) -> true
+      assert(needsEmail({ attendance: attendance(), notification: notif("sending", 1, nowMillis - 125001), nowMillis }) === true, "Status 'sending' 125001ms ago -> true");
+      assert(needsEmail({ attendance: attendance(), notification: notif("sending", 2, nowMillis - 300000), nowMillis }) === true, "Status 'sending' 5min ago attempts=2 -> true");
+
+      // 8. Sending stale but attempts >= 3 -> false
+      assert(needsEmail({ attendance: attendance(), notification: notif("sending", 3, nowMillis - 300000), nowMillis }) === false, "Status 'sending' stale but attempts=3 -> false");
+
+      // 9. Firestore Timestamp formats (seconds/nanoseconds and Date)
+      assert(needsEmail({ attendance: attendance(), notification: { status: "sending", attempts: 1, updatedAt: { seconds: Math.floor((nowMillis - 150000) / 1000), nanoseconds: 0 } }, nowMillis }) === true, "Timestamp with seconds/nanos stale -> true");
+      assert(needsEmail({ attendance: attendance(), notification: { status: "sending", attempts: 1, updatedAt: new Date(nowMillis - 150000) }, nowMillis }) === true, "Date instance stale -> true");
+      assert(needsEmail({ attendance: attendance(), notification: { status: "sending", attempts: 1, updatedAt: nowMillis - 150000 }, nowMillis }) === true, "Numeric millis stale -> true");
+
+      // Summary
+      const summaryDiv = document.getElementById("summary");
+      summaryDiv.textContent = `Total: ${passCount + failCount} | Pass: ${passCount} | Fail: ${failCount}`;
+      summaryDiv.className = "summary " + (failCount > 0 ? "fail" : "pass");
+    </script>
+  </body>
+</html>

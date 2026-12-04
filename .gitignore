@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+firebase-debug.log
+
+# Environment files
+.env
+
+# Firebase Admin SDK keys
+*-adminsdk-*.json
+
+# Kilo config
+.kilo/
+
+# Test runner temp files
+tests/*.mjs
+
+# Verification/final check artifacts
+VERIFY*
+FINAL-CHECK*
