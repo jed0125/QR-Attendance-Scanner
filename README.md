@@ -12,9 +12,9 @@ A QR-based attendance system for a school. Students register once and get a QR c
 
 | Page | Who uses it | Live site | Local (VS Code Live Server) |
 |------|-------------|-----------|------------------------------|
-| Student registration | Students / guardians | https://school-attendance-a487d.web.app/index.html | http://127.0.0.1:5500/index.html |
-| Staff login | Teachers and admins | https://school-attendance-a487d.web.app/login.html | http://127.0.0.1:5500/login.html |
-| Parent login | Guardians | https://school-attendance-a487d.web.app/parent-login.html | http://127.0.0.1:5500/parent-login.html |
+| Student registration | Students / guardians | https://gcnhs-attendance.web.app/index.html | http://127.0.0.1:5500/index.html |
+| Staff login | Teachers and admins | https://gcnhs-attendance.web.app/login.html | http://127.0.0.1:5500/login.html |
+| Parent login | Guardians | https://gcnhs-attendance.web.app/parent-login.html | http://127.0.0.1:5500/parent-login.html |
 
 **Pages reached after signing in:**
 
@@ -29,7 +29,7 @@ A QR-based attendance system for a school. Students register once and get a QR c
 | Backup / export | `backup.html` | Admin only |
 | Parent portal | `parent.html` | Verified guardian |
 
-The Firebase project ID is `school-attendance-a487d`. Firebase web configuration values are public by design. Access is protected by `firestore.rules`, not by hiding the config.
+The Firebase project ID is `gcnhs-attendance`. Firebase web configuration values are public by design. Access is protected by `firestore.rules`, not by hiding the config.
 
 ---
 
@@ -75,14 +75,15 @@ The Firebase project ID is `school-attendance-a487d`. Firebase web configuration
 
 ### 1. Firebase project
 
-1. Create a Firebase project (Spark plan is enough to start) and add a **Web app**.
-2. Put the web app configuration in `js/firebase-config.js`.
+1. Create a Firebase project (the Spark plan is enough to start). Skip Google Analytics. Add a **Web app** and leave "Set up Firebase Hosting" unchecked.
+2. Put the web app configuration in `js/firebase-config.js`. Keep the CDN-style imports that are already in that file. Do not paste the npm-style snippet from the Firebase console.
 3. **Authentication → Sign-in method:** enable **Email/Password** and **Email link (passwordless sign-in)**.
-4. **Firestore Database:** create the database (this project uses `asia-southeast1`).
-5. Select the project and deploy the rules and indexes:
+4. **Firestore Database:** create the database in `asia-southeast1` and start in **production mode**. The location cannot be changed later.
+5. Sign in to the Firebase CLI with the Google account that owns the project, select the project, and deploy the rules and indexes:
 
    ```bash
-   firebase use school-attendance-a487d
+   firebase login
+   firebase use gcnhs-attendance
    firebase deploy --only firestore:rules,firestore:indexes
    ```
 
@@ -93,7 +94,7 @@ The Firebase project ID is `school-attendance-a487d`. Firebase web configuration
 For each teacher or admin:
 
 1. **Authentication → Users → Add user** with an email and a strong password. Copy the generated UID.
-2. **Firestore → Data → `staff` collection → Add document.** Use the **Add document** button in the `staff` column. Do not use "Start collection" inside an existing document.
+2. **Firestore → Data.** For the very first staff member, use **Start collection** and name it `staff`. For everyone after that, open the `staff` collection and use the **Add document** button in the middle column. Never use "Start collection" inside an existing document.
 3. Set **Document ID** to the UID exactly (paste it, do not retype it).
 4. Add fields: `name` (string) and `role` (string, `teacher` or `admin`).
 
@@ -118,7 +119,7 @@ The browser never writes to `staff`. If someone signs in but sees "This account 
    | Property | Value |
    |----------|-------|
    | `FIREBASE_API_KEY` | Web API key from the Firebase web app config |
-   | `FIREBASE_PROJECT_ID` | `school-attendance-a487d` |
+   | `FIREBASE_PROJECT_ID` | `gcnhs-attendance` |
    | `EMAIL_DRY_RUN` | `false` for real sending, `true` to test without sending |
    | `SENDER_NAME` | Sender display name, for example `School Attendance` |
    | `SCHOOL_NAME` | `General Santos City National High School` |
@@ -129,33 +130,66 @@ The browser never writes to `staff`. If someone signs in but sees "This account 
 
 **Important:**
 
-- After any change to the script or its access settings, use **Deploy → Manage deployments → pencil icon → Version: New version → Deploy**. The old version keeps running until you do.
+- After any change to the script code or its access settings, use **Deploy → Manage deployments → pencil icon → Version: New version → Deploy**. The old version keeps running until you do.
+- Changing a Script property does not need a new deployment. The script reads its properties every time it runs.
 - If the browser shows `401` or a CORS error when calling the script, the deployment is not public yet. Check that access is **Anyone** and that you deployed a new version.
+- The Apps Script can belong to a different Google account than the Firebase project. If you move the Firebase project, only `FIREBASE_PROJECT_ID` and `FIREBASE_API_KEY` need new values.
 - Use a dedicated school Gmail account for the script, not a personal account. Recipients can see the sending address.
 
 ### 5. Hosting (Firebase Hosting)
 
 ```bash
-firebase use school-attendance-a487d
-firebase deploy --only hosting
+firebase use gcnhs-attendance
+firebase deploy --only firestore:rules,firestore:indexes,hosting
 ```
 
-The site is served at `https://school-attendance-a487d.web.app` over HTTPS, which the phone camera requires.
+The site is served at `https://gcnhs-attendance.web.app` over HTTPS, which the phone camera requires.
+
+The `hosting.public` setting in `firebase.json` is `"."`, so the whole project folder is a candidate for upload and the `ignore` list decides what stays private. The list excludes hidden folders (`.git`, `.kilo`, `.firebase`), tests, docs, SQL, the Apps Script, the rules files and all Markdown files.
 
 After deploying:
 
-1. Confirm that private files are **not** served. These should all return 404: `/AUDIT.md`, `/firestore.rules`, `/apps-script/Code.gs`, `/docs/RECOVERY.md`, `/tests/csv-tests.html`.
-2. **Authentication → Settings → Authorized domains** should list `school-attendance-a487d.web.app` (it is normally there by default).
-3. Test the camera scanner and a parent login email on a real phone.
+1. The deploy output should say `found` about 35 to 45 files. A much larger number (for example 200 or more) means something extra is being uploaded, such as `.git`. Fix the `ignore` list before continuing.
+2. Confirm that private files are **not** served. These should all return "Page Not Found": `/.git/config`, `/.git/HEAD`, `/AUDIT.md`, `/firestore.rules`, `/apps-script/Code.gs`, `/docs/RECOVERY.md`, `/tests/csv-tests.html`.
+3. **Authentication → Settings → Authorized domains** should list `gcnhs-attendance.web.app` and `gcnhs-attendance.firebaseapp.com` (they are normally there by default).
+4. Test the camera scanner and a parent login email on a real phone.
 
 Deploying makes the registration page public on the internet. Use fake data until the privacy notice has been approved by the school.
 
-### 6. Local development
+### 6. Custom domain (optional)
+
+Firebase Hosting connects a domain you already own. It does not sell domains.
+
+1. Firebase console → **Hosting → Add custom domain**, and enter the domain.
+2. Add the TXT record the wizard shows at your registrar's DNS page. Keep it there permanently.
+3. Add the A records the wizard shows. Use the values from the wizard, not values copied from elsewhere.
+4. Wait for the status to become **Connected**. DNS and the SSL certificate can take up to 24 hours.
+5. **Authentication → Settings → Authorized domains:** add the new domain (and `www.` if used). Parent email-link login fails without this.
+6. Check that the parent login redirect uses the current site address (`window.location.origin`) and not a hardcoded address.
+7. If the Google Cloud API key is restricted to specific domains, add the new domain there too.
+
+### 7. Local development
 
 1. Open the folder in VS Code and install the **Live Server** extension.
 2. Right-click `index.html` and choose **Open with Live Server**. The page opens at `http://127.0.0.1:5500`. Opening files with `file://` does not work with JavaScript modules.
 3. If login fails locally, add `127.0.0.1` under **Authentication → Settings → Authorized domains**.
 4. Use fake test data only: example emails, example phone numbers like `09171234567`, and fake LRNs like `123456789012`.
+
+---
+
+## Deploying for another school
+
+Use one Firebase project and one Apps Script per school, so each school's student data stays separate and each has its own free quotas.
+
+1. Create a new Firebase project and Web app, and replace the values in `js/firebase-config.js`.
+2. Enable Email/Password and Email link sign-in, and create the Firestore database in production mode.
+3. Change the project ID in `.firebaserc`, run `firebase login` with the right account, and deploy rules, indexes and hosting.
+4. Create the first admin account and `staff/{uid}` document.
+5. Set the school's name, address, DPO details and other values in `js/site-config.js`.
+6. Create a new Apps Script project from `apps-script/Code.gs`, set its properties, deploy it as a web app, and put its URL in `APPS_SCRIPT_URL`.
+7. Save the school calendar in **Settings** and run the smoke test below.
+
+Firebase project IDs cannot be renamed, and the ID becomes the default site address, so choose it carefully.
 
 ---
 
@@ -223,6 +257,7 @@ A day with a time-in but no time-out is flagged "No time-out".
 - [ ] As a teacher, try to withdraw a student. It is denied.
 - [ ] Sign in at the parent login with the guardian's email. Only that child's attendance shows.
 - [ ] Open the live site on a phone and test the camera scanner.
+- [ ] Check that `/.git/config`, `/firestore.rules` and `/AUDIT.md` return "Page Not Found" on the live site.
 
 ---
 
@@ -232,6 +267,7 @@ A day with a time-in but no time-out is flagged "No time-out".
 - **Retention.** There is no built-in deletion or retention workflow. Attendance and notifications are immutable from the client, so removal needs an administrative script.
 - **Browser storage.** The parent login email is kept in `localStorage` until sign-in completes. On a shared device another person could see it.
 - **Script integrity.** The external scripts (QRCode.js, html5-qrcode) are version-pinned but have no Subresource Integrity hashes. Self-hosting reviewed copies is the robust fix.
+- **Hosting folder.** Hosting serves the project root, so any new file added there is public unless the `ignore` list covers it. Moving the site files into a dedicated `public/` folder would remove this risk.
 - **Withdrawal and reactivation gap.** Days between a withdrawal and a later reactivation have no record and appear as absent in reports.
 - **Offline scanning.** If the device is offline, the scan is not saved. Have a paper fallback at the gate.
 - **Gmail sending limit.** About 100 emails per day for a personal Gmail account.
