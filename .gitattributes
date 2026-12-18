@@ -1,0 +1,13 @@
+# Normalize line endings in the repository.
+* text=auto
+
+# Source and config files use LF in the repository and working tree.
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.rules text eol=lf
+*.gs text eol=lf
+*.sql text eol=lf
