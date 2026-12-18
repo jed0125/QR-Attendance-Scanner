@@ -1,0 +1,13 @@
+{
+  "name": "qr-attendance-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Test tooling for QR attendance (Firestore rules emulator tests)",
+  "scripts": {
+    "test:rules-emulator": "firebase emulators:exec --only firestore --project demo-qr-attendance-task-a \"node tests/rules-emulator-tests.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "6.0.0",
+    "firebase": "13.5.1"
+  }
+}

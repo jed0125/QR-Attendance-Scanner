@@ -6,6 +6,11 @@
 
 export const SCHOOL_NAME = "General Santos City National High School";
 export const SCHOOL_TAGLINE = "Daily attendance · Calumpang";
+// Runtime school name resolved from settings/school.schoolName, falling back
+// to SCHOOL_NAME. Public pre-auth pages keep the static fallback because
+// settings/school requires an authenticated read.
+let activeSchoolName = SCHOOL_NAME;
+let previousSchoolName = SCHOOL_NAME;
 export const SCHOOL_ADDRESS = "[SCHOOL ADDRESS]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const SCHOOL_PHONE = "[SCHOOL PHONE]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const SENDER_EMAIL = "your-school-gmail@gmail.com";
@@ -84,13 +89,44 @@ export const LOGO_FAVICON = "data:image/svg+xml," + encodeURIComponent(
 );
 
 /**
+ * Current resolved school name (settings/school.schoolName or fallback).
+ * @returns {string}
+ */
+export function getActiveSchoolName() {
+  return activeSchoolName;
+}
+
+/**
+ * Update the active school name from settings/school data and re-apply it.
+ * @param {Object|null|undefined} settings
+ */
+export function setSchoolNameFromSettings(settings) {
+  const candidate = settings && typeof settings.schoolName === "string"
+    ? settings.schoolName.trim()
+    : "";
+  previousSchoolName = activeSchoolName;
+  activeSchoolName = candidate || SCHOOL_NAME;
+  if (typeof document !== "undefined") {
+    applySiteConfig();
+  }
+}
+
+/**
  * Apply site config: school name, tagline, favicon, and sender email cues.
  */
 export function applySiteConfig() {
   // Update all school-name elements safely with textContent
   document.querySelectorAll(".school-name").forEach((el) => {
-    el.textContent = SCHOOL_NAME;
+    el.textContent = activeSchoolName;
   });
+
+  document.querySelectorAll("#id-school-name").forEach((el) => {
+    el.textContent = activeSchoolName;
+  });
+
+  if (typeof document.title === "string" && previousSchoolName && previousSchoolName !== activeSchoolName) {
+    document.title = document.title.split(previousSchoolName).join(activeSchoolName);
+  }
 
   document.querySelectorAll(".school-tagline").forEach((el) => {
     el.textContent = SCHOOL_TAGLINE;

@@ -35,6 +35,17 @@
         <h2 id="settings-title" class="visually-hidden">School Calendar Configuration</h2>
 
         <form id="settings-form" class="settings-form" novalidate>
+          <!-- School Profile Card -->
+          <div class="card settings-card">
+            <h3 class="settings-card__title">School Profile</h3>
+            <div class="field">
+              <label for="school-name">School name</label>
+              <input type="text" id="school-name" name="schoolName" maxlength="120" autocomplete="organization" aria-describedby="school-name-error school-name-hint">
+              <p class="field-hint" id="school-name-hint">Shown in page headers and notification emails. If blank or missing, the site falls back to its default school name.</p>
+              <p class="field-error" id="school-name-error"></p>
+            </div>
+          </div>
+
           <!-- School Year Card -->
           <div class="card settings-card">
             <h3 class="settings-card__title">School Year</h3>
@@ -75,6 +86,14 @@
                 <label for="absent-after">Absent after</label>
                 <input type="time" id="absent-after" name="absentAfter" step="60" aria-describedby="absent-error">
                 <p class="field-error" id="absent-error"></p>
+              </div>
+            </div>
+            <div class="filter-row">
+              <div class="field filter-field">
+                <label for="early-departure-before">Early departure before <span class="field-optional">(optional)</span></label>
+                <input type="time" id="early-departure-before" name="earlyDepartureBefore" step="60" placeholder="15:00" aria-describedby="early-departure-before-error early-departure-hint">
+                <p class="field-hint" id="early-departure-hint">Leave blank to disable early-departure notifications. Example cutoff: 15:00.</p>
+                <p class="field-error" id="early-departure-before-error"></p>
               </div>
             </div>
           </div>

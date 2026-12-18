@@ -15,6 +15,10 @@ export const DEFAULT_SETTINGS = {
   schoolDays: [1, 2, 3, 4, 5], // Monday-Friday (1=Monday, 7=Sunday)
   lateAfter: "08:00",    // HH:MM 24-hour
   absentAfter: "10:00",  // HH:MM 24-hour
+  // Blank disables early-departure notifications. The admin form shows "15:00"
+  // only as a placeholder, not as a runtime default.
+  earlyDepartureBefore: "",
+  schoolName: "General Santos City National High School", // fallback for settings/school.schoolName
   holidays: [],          // array of YYYY-MM-DD strings
   holidayNames: {},      // map of YYYY-MM-DD -> holiday name (max 60 chars)
   holidayLog: []         // capped audit log: {date, action, by, at}

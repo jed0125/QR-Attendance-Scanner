@@ -47,3 +47,17 @@ export function needsEmail({ attendance, notification, nowMillis }) {
 
   return false;
 }
+
+/**
+ * Notification lookups must be keyed by the notification's attendanceId field,
+ * because new notification doc IDs are {studentId}_{logDay}_{type} while email
+ * requests are keyed by attendanceId.
+ * @param {Object|null|undefined} notification
+ * @returns {string|null}
+ */
+export function getNotificationAttendanceId(notification) {
+  if (!notification || typeof notification !== "object") return null;
+  return typeof notification.attendanceId === "string" && notification.attendanceId
+    ? notification.attendanceId
+    : null;
+}

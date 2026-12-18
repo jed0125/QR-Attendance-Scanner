@@ -3,6 +3,7 @@ import { getFirestore, doc, getDoc, setDoc, serverTimestamp } from "https://www.
 import { app } from "./firebase-config.js";
 import { initAuthGuard, getCurrentStaff, hidePageContent, showPageContent, signOutAndRedirect } from "./auth-guard.js";
 import { initStaffNav } from "./nav.js";
+import { setSchoolNameFromSettings } from "./site-config.js";
 import {
   DEFAULT_SETTINGS,
   todayDateString,
@@ -210,10 +211,14 @@ async function loadSettings() {
     }
 
     // Fill form
+    document.querySelector("#school-name").value = settings.schoolName || DEFAULT_SETTINGS.schoolName;
     document.querySelector("#school-year-start").value = settings.schoolYearStart || "";
     document.querySelector("#school-year-end").value = settings.schoolYearEnd || "";
-    document.querySelector("#late-after").value = settings.lateAfter || "08:00";
-    document.querySelector("#absent-after").value = settings.absentAfter || "10:00";
+    document.querySelector("#late-after").value = settings.lateAfter || DEFAULT_SETTINGS.lateAfter;
+    document.querySelector("#absent-after").value = settings.absentAfter || DEFAULT_SETTINGS.absentAfter;
+    // Blank means early-departure notifications are disabled. "15:00" is only
+    // the form placeholder, never a runtime default.
+    document.querySelector("#early-departure-before").value = settings.earlyDepartureBefore || "";
 
     // Check day checkboxes
     (settings.schoolDays || DEFAULT_SETTINGS.schoolDays).forEach(d => {
@@ -837,6 +842,14 @@ function validateForm() {
   const end = document.querySelector("#school-year-end").value;
   const lateAfter = document.querySelector("#late-after").value;
   const absentAfter = document.querySelector("#absent-after").value;
+  const schoolName = document.querySelector("#school-name").value.trim();
+  const earlyDepartureBefore = document.querySelector("#early-departure-before").value.trim();
+
+  // Validate school name (fallback is applied on save when blank)
+  if (schoolName.length > 120) {
+    setFieldError("school-name", "School name must be 120 characters or fewer.");
+    valid = false;
+  }
 
   // Check at least one day selected
   const selectedDays = Array.from(document.querySelectorAll('input[name="schoolDays"]:checked')).map(cb => Number(cb.value));
@@ -861,6 +874,12 @@ function validateForm() {
       setFieldError("absent-after", "Absent after must be later than late after.");
       valid = false;
     }
+  }
+
+  // Early departure is optional; blank disables it.
+  if (earlyDepartureBefore && !/^([01]\d|2[0-3]):[0-5]\d$/.test(earlyDepartureBefore)) {
+    setFieldError("early-departure-before", "Enter a valid time (HH:MM) or leave blank.");
+    valid = false;
   }
 
   // Validate holidays count
@@ -897,18 +916,23 @@ form.addEventListener("submit", async (event) => {
     const staff = getCurrentStaff();
     holidayNames = sanitizeHolidayNames(holidayNames, holidays);
     holidayLog = capHolidayLog(holidayLog);
+    const savedSchoolName = document.querySelector("#school-name").value.trim() || DEFAULT_SETTINGS.schoolName;
+    const savedEarlyDepartureBefore = document.querySelector("#early-departure-before").value.trim();
     await setDoc(settingsRef, {
+      schoolName: savedSchoolName,
       schoolYearStart: document.querySelector("#school-year-start").value || null,
       schoolYearEnd: document.querySelector("#school-year-end").value || null,
       schoolDays: selectedDays,
-      lateAfter: document.querySelector("#late-after").value || "08:00",
-      absentAfter: document.querySelector("#absent-after").value || "10:00",
+      lateAfter: document.querySelector("#late-after").value || DEFAULT_SETTINGS.lateAfter,
+      absentAfter: document.querySelector("#absent-after").value || DEFAULT_SETTINGS.absentAfter,
+      earlyDepartureBefore: savedEarlyDepartureBefore,
       holidays,
       holidayNames,
       holidayLog,
       updatedAt: serverTimestamp(),
       updatedBy: staff.uid
     });
+    setSchoolNameFromSettings({ schoolName: savedSchoolName });
 
     showStatus("Settings saved successfully.", false);
     formMessage.textContent = "Settings saved.";

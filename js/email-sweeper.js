@@ -4,9 +4,11 @@
  * Shared in-memory Maps populated by onSnapshot listeners.
  */
 
-import { needsEmail } from "./email-rules.js";
+import { needsEmail, getNotificationAttendanceId } from "./email-rules.js";
 import { requestEmail, flushOutbox } from "./email.js";
 import { todayLogDay } from "./school-calendar.js";
+import { isNoClassLogDay } from "./notification-events.js";
+import { getSchoolSettings } from "./school-settings.js";
 import {
   getFirestore,
   collection,
@@ -56,7 +58,51 @@ export const attendanceMap = new Map();
  * @type {Map<string, Object>}
  */
 export const notificationsMap = new Map();
+
+// Secondary index: attendanceId -> notification data.
+// Notification doc IDs are {studentId}_{logDay}_{type}; attendance/email keys
+// remain {studentId}_{type}_{logDay}. All email lookups use the notification's
+// attendanceId field so a new doc ID cannot trigger duplicate email requests.
+const notificationsByAttendanceId = new Map();
+const notificationAttendanceKeyByDocId = new Map();
 const mapSubscribers = new Set();
+
+function indexNotificationDoc(docId, data) {
+  const previousKey = notificationAttendanceKeyByDocId.get(docId);
+  if (previousKey && notificationsByAttendanceId.get(previousKey) === notificationsMap.get(docId)) {
+    notificationsByAttendanceId.delete(previousKey);
+  }
+
+  notificationsMap.set(docId, data);
+  const attendanceId = getNotificationAttendanceId(data);
+  if (attendanceId) {
+    notificationsByAttendanceId.set(attendanceId, data);
+    notificationAttendanceKeyByDocId.set(docId, attendanceId);
+  } else {
+    notificationAttendanceKeyByDocId.delete(docId);
+  }
+}
+
+function removeNotificationDoc(docId) {
+  const previousData = notificationsMap.get(docId);
+  const attendanceId = notificationAttendanceKeyByDocId.get(docId);
+  if (attendanceId && notificationsByAttendanceId.get(attendanceId) === previousData) {
+    notificationsByAttendanceId.delete(attendanceId);
+  }
+  notificationsMap.delete(docId);
+  notificationAttendanceKeyByDocId.delete(docId);
+}
+
+/**
+ * Get the notification for an attendance record regardless of notification
+ * document ID (legacy ID == attendanceId or new deterministic event ID).
+ * @param {string} attendanceId
+ * @returns {Object|null}
+ */
+export function getNotificationByAttendanceId(attendanceId) {
+  if (!attendanceId) return null;
+  return notificationsByAttendanceId.get(attendanceId) || null;
+}
 
 /**
  * Subscribe to updates from the shared attendance and notification Maps.
@@ -177,9 +223,9 @@ export function startListeners(logDay) {
     (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === "removed") {
-          notificationsMap.delete(change.doc.id);
+          removeNotificationDoc(change.doc.id);
         } else {
-          notificationsMap.set(change.doc.id, change.doc.data());
+          indexNotificationDoc(change.doc.id, change.doc.data());
         }
       });
       notificationsReady = true;
@@ -206,6 +252,8 @@ export function stopListeners() {
   }
   attendanceMap.clear();
   notificationsMap.clear();
+  notificationsByAttendanceId.clear();
+  notificationAttendanceKeyByDocId.clear();
   attendanceReady = false;
   notificationsReady = false;
   subscribedLogDay = null;
@@ -244,10 +292,19 @@ export async function sweepToday() {
     const nowMillis = Date.now();
 
     // Find records that need emails using needsEmail()
+    const settings = getSchoolSettings();
     const recordsNeedingEmail = [];
 
     for (const [attendanceId, attendance] of attendanceMap) {
-      const notif = notificationsMap.get(attendanceId);
+      // No-class days never create notifications.
+      if (isNoClassLogDay({
+        logDay: attendance.logDay,
+        settings,
+        nowMillis
+      })) {
+        continue;
+      }
+      const notif = getNotificationByAttendanceId(attendanceId);
       if (needsEmail({ attendance, notification: notif, nowMillis })) {
         recordsNeedingEmail.push(attendanceId);
       }

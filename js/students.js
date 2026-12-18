@@ -5,7 +5,7 @@ import { initStaffNav } from "./nav.js";
 import { DEFAULT_SETTINGS } from "./school-calendar.js";
 import { downloadCsv } from "./csv.js";
 import { formatGuardianPhone } from "./phone.js";
-import { SCHOOL_NAME } from "./site-config.js";
+import { getActiveSchoolName, setSchoolNameFromSettings } from "./site-config.js";
 import { createLogoImage } from "./brand.js";
 import { renderQrCode } from "./qr-card.js";
 
@@ -265,7 +265,7 @@ function downloadQrPng(container, filename) {
 
 function showStudentQr(student) {
   renderQr(qrCodeContainer, student.id);
-  if (qrSchoolName) qrSchoolName.textContent = SCHOOL_NAME;
+  if (qrSchoolName) qrSchoolName.textContent = getActiveSchoolName();
   qrStudentName.textContent = student.studentName || "\u2014";
   qrGradeSection.textContent = student.gradeSection || "\u2014";
   if (qrCardLogo && qrCardLogo.childElementCount === 0) {
@@ -317,7 +317,7 @@ function createQrCard(student, qrContainerId) {
 
   const schoolName = document.createElement("div");
   schoolName.className = "id-card__school-name";
-  schoolName.textContent = SCHOOL_NAME;
+  schoolName.textContent = getActiveSchoolName();
   schoolInfo.appendChild(schoolName);
 
   const idLabel = document.createElement("span");
@@ -358,7 +358,7 @@ async function printQrCards(ids) {
     return;
   }
 
-  printSchoolName.textContent = SCHOOL_NAME;
+  printSchoolName.textContent = getActiveSchoolName();
   qrCardsGrid.replaceChildren();
   document.body.classList.add("printing-qr-cards");
 
@@ -445,6 +445,7 @@ async function loadStudents() {
     const settingsSnapshot = await getDoc(doc(db, "settings", "school"));
     if (settingsSnapshot.exists()) {
       settings = { ...DEFAULT_SETTINGS, ...settingsSnapshot.data() };
+      setSchoolNameFromSettings(settings);
     }
   } catch (error) {
     console.error("Failed to load settings:", error);

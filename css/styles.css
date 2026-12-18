@@ -5380,3 +5380,112 @@ body.page-scanner {
     display: block !important;
   }
 }
+
+/* ----- Parent portal: notifications & preferences ----- */
+.parent-tabs {
+  flex-wrap: wrap;
+}
+
+.parent-tabs .tab-button {
+  flex: 1 1 112px;
+}
+
+.parent-prefs-intro {
+  margin: 0 0 14px;
+  color: var(--color-text-muted);
+  font-size: 0.9375rem;
+}
+
+.parent-notification-list {
+  display: grid;
+  gap: 10px;
+}
+
+.parent-notification-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.parent-notification-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.parent-notification-type {
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+
+.parent-notification-time {
+  color: var(--color-text-muted);
+  font-size: 0.8125rem;
+}
+
+.parent-notification-status {
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.parent-prefs-card {
+  padding: 22px;
+}
+
+.parent-prefs-group {
+  margin: 0 0 18px;
+  padding: 0;
+  border: 0;
+}
+
+.parent-prefs-group legend {
+  margin-bottom: 8px;
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+
+.parent-pref-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  cursor: pointer;
+}
+
+.parent-pref-toggle:last-child {
+  border-bottom: 0;
+}
+
+.parent-pref-toggle input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--color-school-green);
+}
+
+.parent-pref-toggle--disabled {
+  color: var(--color-text-muted);
+  cursor: not-allowed;
+}
+
+.parent-pref-soon {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-grey-chip-bg);
+  color: var(--color-grey-chip-text);
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}

@@ -2,11 +2,13 @@ import { getFirestore, doc, getDoc, collection, query, where, limit, getDocs } f
 import { app } from "./firebase-config.js";
 import { initAuthGuard, hidePageContent, showPageContent, signOutAndRedirect } from "./auth-guard.js";
 import { initStaffNav } from "./nav.js";
-import { DEFAULT_SETTINGS, todayLogDay, DAY_MS, getDayStatus, formatManilaTime, dayToDateString } from "./school-calendar.js";
+import { DEFAULT_SETTINGS, todayLogDay, DAY_MS, getDayStatus, formatManilaTime, dayToDateString, logDayFromMillis } from "./school-calendar.js";
 import { requestEmail } from "./email.js";
-import { initEmailSweeper, stopEmailSweeper, attendanceMap, notificationsMap, subscribeToMaps } from "./email-sweeper.js";
-import { maskEmail, maskPhone } from "./site-config.js";
+import { initEmailSweeper, stopEmailSweeper, attendanceMap, notificationsMap, subscribeToMaps, getNotificationByAttendanceId } from "./email-sweeper.js";
+import { maskEmail, maskPhone, setSchoolNameFromSettings } from "./site-config.js";
 import { downloadCsv } from "./csv.js";
+import { initSchoolSettings } from "./school-settings.js";
+import { isNoClassLogDay } from "./notification-events.js";
 
 const db = getFirestore(app);
 
@@ -115,14 +117,12 @@ function setTodayLabels() {
   if (todayDateChip) todayDateChip.textContent = shortDate;
 }
 
-// Load school settings
+// Load school settings (shared cached settings, with fallback to defaults)
 async function loadSettings() {
   try {
-    const settingsRef = doc(db, "settings", "school");
-    const snap = await getDoc(settingsRef);
-    if (snap.exists()) {
-      settings = { ...DEFAULT_SETTINGS, ...snap.data() };
-    }
+    const loaded = await initSchoolSettings();
+    settings = { ...DEFAULT_SETTINGS, ...loaded };
+    setSchoolNameFromSettings(loaded);
     await loadStudents();
   } catch (error) {
     console.error("Failed to load settings:", error);
@@ -204,6 +204,12 @@ function millisFromTimestamp(timestamp) {
   return timestamp.toMillis ? timestamp.toMillis() : (timestamp.seconds ? timestamp.seconds * 1000 : null);
 }
 
+function withdrawnLogDayFor(student) {
+  if (!student || student.status !== "withdrawn" || !student.statusChangedAt) return null;
+  const millis = millisFromTimestamp(student.statusChangedAt);
+  return millis ? logDayFromMillis(millis) : null;
+}
+
 // Compute status for each student and return the daily rows.
 function computeStudentStatuses() {
   const logDay = todayLogDay();
@@ -257,7 +263,7 @@ function emailSummaryFor(student, attendance) {
   const failedIds = [];
 
   for (const attendanceId of attendanceIds) {
-    const notification = notificationsMap.get(attendanceId);
+    const notification = getNotificationByAttendanceId(attendanceId);
     if (!notification) continue;
     if (notification.status === "sent") {
       sentCount++;
@@ -571,11 +577,23 @@ function getEmailProblems() {
   }
 
   const problems = [];
+  const nowMillis = Date.now();
 
   for (const attendanceId of attendanceIds) {
-    const notification = notificationsMap.get(attendanceId);
+    const notification = getNotificationByAttendanceId(attendanceId);
     const studentId = attendanceId.split("_")[0];
     const student = studentMap.get(studentId);
+
+    // No-class days never get notifications, so do not flag them as problems.
+    if (student && isNoClassLogDay({
+      logDay,
+      settings,
+      approvedLogDay: approvedLogDayFor(student),
+      withdrawnLogDay: withdrawnLogDayFor(student),
+      nowMillis
+    })) {
+      continue;
+    }
 
     if (!notification) {
       problems.push({ attendanceId, student, type: "missing", notification: null });

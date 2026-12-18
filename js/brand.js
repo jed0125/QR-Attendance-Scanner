@@ -1,4 +1,4 @@
-import { SCHOOL_NAME, SCHOOL_TAGLINE, LOGO_URL, applySiteConfig } from "./site-config.js";
+import { SCHOOL_TAGLINE, LOGO_URL, applySiteConfig, getActiveSchoolName } from "./site-config.js";
 
 /**
  * Fallback logo mark (inline SVG) used when img/school-logo.png cannot load.
@@ -69,7 +69,7 @@ export function createBrandBlock() {
 
   const schoolName = document.createElement("span");
   schoolName.className = "school-name";
-  schoolName.textContent = SCHOOL_NAME;
+  schoolName.textContent = getActiveSchoolName();
   copy.appendChild(schoolName);
 
   const tagline = document.createElement("span");

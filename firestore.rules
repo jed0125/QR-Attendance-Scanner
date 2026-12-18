@@ -31,6 +31,37 @@ service cloud.firestore {
         && resource.data.guardianEmail == request.auth.token.email.lower();
     }
 
+    // Helper function: validates a parent notification preferences map.
+    // Every preference key must be present and must be a boolean.
+    function isValidParentPrefs(prefs) {
+      return prefs is map
+        && prefs.keys().hasAll([
+          'email',
+          'push',
+          'arrival',
+          'departure',
+          'late',
+          'absent',
+          'earlyDeparture'
+        ])
+        && prefs.keys().hasOnly([
+          'email',
+          'push',
+          'arrival',
+          'departure',
+          'late',
+          'absent',
+          'earlyDeparture'
+        ])
+        && prefs.email is bool
+        && prefs.push is bool
+        && prefs.arrival is bool
+        && prefs.departure is bool
+        && prefs.late is bool
+        && prefs.absent is bool
+        && prefs.earlyDeparture is bool;
+    }
+
     // Students collection — Phase 1 public registration remains available to unauthenticated visitors.
     // Signed-in parents cannot use the public create rule to write student records.
     // Phase 6A: gradeSection and guardianPhone are now required.
@@ -187,12 +218,14 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Notifications collection — Phase 4
-    // One document per attendance record. Doc ID equals attendanceId.
+    // Notifications collection — Phase 4, extended for notification events (Task A)
+    // One document per attendance event.
+    // Doc ID = {studentId}_{logDay}_{type} (deterministic).
+    // Legacy documents used doc ID == attendanceId; they remain readable and
+    // updatable under the same legacy status-transition rules below.
     // Idempotency design:
-    // - The document ID is deterministic (matches attendanceId), so duplicate
-    //   create attempts from the client or retries from Apps Script naturally
-    //   collide on the same document.
+    // - The document ID is deterministic per student, day, and event type, so
+    //   duplicate create attempts collide on the same document and are rejected.
     // - Status 'sending' means a send is in progress. If the Apps Script crashes
     //   or times out, the document stays 'sending'. The rules allow a retry
     //   (update to 'sending' with attempts+1) only when the previous 'sending'
@@ -201,23 +234,33 @@ service cloud.firestore {
     //   recovery from transient failures.
     // - Status 'sent' is terminal: no further updates allowed. This guarantees
     //   at-most-once email delivery from the system's perspective.
-    // - 'skipped' is also terminal (used for dry-run mode).
+    // - 'skipped' is also terminal (used for dry-run/preferences).
+    // - channels.* mirrors the legacy top-level status; transitions are still
+    //   driven only by the legacy top-level status/attempts/updatedAt fields.
     match /notifications/{docId} {
       // Staff may read (get and list) notification documents.
-      allow get, list: if isStaff();
+      // Parents may read only their own guardianEmail notification documents.
+      allow get, list: if isStaff()
+        || isGuardianOf(resource);
 
       // Staff may create a notification only when:
-      // - The attendance document with the same ID exists (prevents orphan notifications)
-      // - Exactly the allowed fields and no others
-      // - status == 'sending' (initial state)
-      // - attempts == 1 (first attempt)
-      // - createdAt and updatedAt == request.time (server timestamps)
-      // - channel == 'email' (only channel supported)
+      // - The referenced attendance document exists and matches studentId,
+      //   logDay, guardianEmail, and the event family (arrival/late = time_in,
+      //   departure/earlyDeparture = time_out)
+      // - Exactly the allowed fields and no others (legacy channel field kept)
+      // - docId == studentId + '_' + string(logDay) + '_' + type
+      // - status == 'sending' (initial legacy state), attempts == 1
+      // - channels.email and channels.push start 'pending'
+      // - createdAt and updatedAt == request.time
       allow create: if isStaff()
-        && exists(/databases/$(database)/documents/attendance/$(docId))
         && request.resource.data.keys().hasAll([
           'attendanceId',
+          'studentId',
+          'logDay',
+          'type',
+          'guardianEmail',
           'channel',
+          'channels',
           'status',
           'attempts',
           'createdAt',
@@ -225,14 +268,39 @@ service cloud.firestore {
         ])
         && request.resource.data.keys().hasOnly([
           'attendanceId',
+          'studentId',
+          'logDay',
+          'type',
+          'guardianEmail',
           'channel',
+          'channels',
           'status',
           'attempts',
           'createdAt',
           'updatedAt'
         ])
-        && request.resource.data.attendanceId == docId
+        && request.resource.data.attendanceId is string
+        && request.resource.data.studentId is string
+        && request.resource.data.logDay is int
+        && request.resource.data.guardianEmail is string
+        && request.resource.data.type in ['arrival', 'departure', 'late', 'earlyDeparture']
+        && exists(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId))
+        && get(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId)).data.studentId == request.resource.data.studentId
+        && get(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId)).data.logDay == request.resource.data.logDay
+        && get(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId)).data.guardianEmail == request.resource.data.guardianEmail
+        && (
+          (request.resource.data.type in ['arrival', 'late']
+            && get(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId)).data.type == 'time_in')
+          || (request.resource.data.type in ['departure', 'earlyDeparture']
+            && get(/databases/$(database)/documents/attendance/$(request.resource.data.attendanceId)).data.type == 'time_out')
+        )
+        && docId == request.resource.data.studentId + '_' + string(request.resource.data.logDay) + '_' + request.resource.data.type
         && request.resource.data.channel == 'email'
+        && request.resource.data.channels is map
+        && request.resource.data.channels.keys().hasAll(['email', 'push'])
+        && request.resource.data.channels.keys().hasOnly(['email', 'push'])
+        && request.resource.data.channels.email == 'pending'
+        && request.resource.data.channels.push == 'pending'
         && request.resource.data.status == 'sending'
         && request.resource.data.attempts == 1
         && request.resource.data.createdAt == request.time
@@ -247,16 +315,33 @@ service cloud.firestore {
       // 3. Terminal failure: current status is 'sending', new status is 'failed' or 'skipped'.
       //    updatedAt == request.time, lastError set (for 'failed').
       // 'sent' and 'skipped' are terminal — no further changes allowed.
-      // Only status, attempts, lastError, updatedAt, sentAt may change.
+      // Only status, attempts, lastError, updatedAt, sentAt, and the channels
+      // mirror may change. Legacy documents without channels remain updatable.
       allow update: if isStaff()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status',
           'attempts',
           'lastError',
           'updatedAt',
-          'sentAt'
+          'sentAt',
+          'channels'
         ])
         && request.resource.data.updatedAt == request.time
+        && (
+          !request.resource.data.keys().hasAny(['channels'])
+          || (
+            request.resource.data.channels is map
+            && request.resource.data.channels.keys().hasAll(['email', 'push'])
+            && request.resource.data.channels.keys().hasOnly(['email', 'push'])
+            && request.resource.data.channels.push == 'pending'
+            && request.resource.data.channels.email in ['pending', 'sent', 'failed', 'retrying', 'skipped']
+            && (
+              request.resource.data.status in ['sent', 'failed', 'skipped']
+                ? request.resource.data.channels.email == request.resource.data.status
+                : request.resource.data.channels.email in ['pending', 'retrying']
+            )
+          )
+        )
         && (
           // Retry from failed (attempts < 3) or stale sending (> 125000 ms)
           (
@@ -281,11 +366,46 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Parents collection — one document per parent auth UID (parents/{uid}).
+    // Stores notification preferences. Parents may read/write only their own
+    // document; staff may read/list for notification sending. All preference
+    // values must be booleans.
+    match /parents/{uid} {
+      allow get: if isStaff()
+        || (isParent()
+          && request.auth.uid == uid
+          && resource.data.email == request.auth.token.email.lower());
+
+      // Staff need list access for the email worker's guardianEmail lookup.
+      allow list: if isStaff();
+
+      allow create: if isParent()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasAll(['email', 'prefs', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['email', 'prefs', 'createdAt', 'updatedAt'])
+        && request.resource.data.email is string
+        && request.resource.data.email == request.auth.token.email.lower()
+        && isValidParentPrefs(request.resource.data.prefs)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isParent()
+        && request.auth.uid == uid
+        && resource.data.email == request.auth.token.email.lower()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['prefs', 'updatedAt'])
+        && isValidParentPrefs(request.resource.data.prefs)
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
     // Settings document — Phase 6A
     // Single document at settings/school containing school calendar configuration.
-    // Fields: schoolYearStart (YYYY-MM-DD), schoolYearEnd (YYYY-MM-DD),
+    // Fields: schoolName (optional string, fallback in clients/worker),
+    // schoolYearStart (YYYY-MM-DD), schoolYearEnd (YYYY-MM-DD),
     // schoolDays (array of ints 1-7, 1=Monday), lateAfter (HH:MM),
-    // absentAfter (HH:MM), holidays (array of YYYY-MM-DD, max 100),
+    // absentAfter (HH:MM), earlyDepartureBefore (optional '' or HH:MM),
+    // holidays (array of YYYY-MM-DD, max 100),
     // holidayNames (optional map of YYYY-MM-DD -> name, max 100 entries),
     // holidayLog (optional array of audit entries, max 50),
     // updatedAt (server timestamp), updatedBy (staff UID).
@@ -302,17 +422,23 @@ service cloud.firestore {
       // - updatedAt == request.time, updatedBy == request.auth.uid
       allow create, update: if isAdmin()
         && request.resource.data.keys().hasOnly([
+          'schoolName',
           'schoolYearStart',
           'schoolYearEnd',
           'schoolDays',
           'lateAfter',
           'absentAfter',
+          'earlyDepartureBefore',
           'holidays',
           'holidayNames',
           'holidayLog',
           'updatedAt',
           'updatedBy'
         ])
+        && (!request.resource.data.keys().hasAny(['schoolName'])
+          || (request.resource.data.schoolName is string
+            && request.resource.data.schoolName.size() >= 1
+            && request.resource.data.schoolName.size() <= 120))
         && request.resource.data.schoolYearStart is string
         && request.resource.data.schoolYearStart.matches('^\\d{4}-\\d{2}-\\d{2}$')
         && request.resource.data.schoolYearEnd is string
@@ -325,6 +451,11 @@ service cloud.firestore {
         && request.resource.data.lateAfter.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
         && request.resource.data.absentAfter is string
         && request.resource.data.absentAfter.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
+        // earlyDepartureBefore is optional; blank disables early-departure notifications.
+        && (!request.resource.data.keys().hasAny(['earlyDepartureBefore'])
+          || request.resource.data.earlyDepartureBefore == ''
+          || (request.resource.data.earlyDepartureBefore is string
+            && request.resource.data.earlyDepartureBefore.matches('^([01]\\d|2[0-3]):[0-5]\\d$')))
         // The admin settings page already validates date format in JavaScript
         && request.resource.data.holidays is list
         && request.resource.data.holidays.size() <= 100

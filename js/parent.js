@@ -1,7 +1,6 @@
 import { getAuth, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
-import { getFirestore, collection, query, where, getDocs, onSnapshot, orderBy } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
+import { getFirestore, collection, query, where, getDocs, onSnapshot, orderBy, limit, doc, getDoc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
 import { app } from "./firebase-config.js";
-import { doc, getDoc } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
 import {
   DEFAULT_SETTINGS,
   todayLogDay,
@@ -13,7 +12,13 @@ import {
   getStatusDisplay,
   logDayFromMillis
 } from "./school-calendar.js";
-import { maskEmail } from "./site-config.js";
+import { maskEmail, setSchoolNameFromSettings } from "./site-config.js";
+import {
+  DEFAULT_PARENT_PREFS,
+  normalizeParentPrefs,
+  NOTIFICATION_TYPE_LABELS,
+  getParentTodayDisplay
+} from "./notification-events.js";
 
 const auth = getAuth(app);
 const db = getFirestore(app);
@@ -31,7 +36,9 @@ const tabButtons = document.querySelectorAll(".tab-button");
 const tabPanels = {
   today: document.querySelector("#panel-today"),
   history: document.querySelector("#panel-history"),
-  summary: document.querySelector("#panel-summary")
+  summary: document.querySelector("#panel-summary"),
+  notifications: document.querySelector("#panel-notifications"),
+  preferences: document.querySelector("#panel-preferences")
 };
 const todayContainer = document.querySelector("#today-container");
 const todayEmpty = document.querySelector("#today-empty");
@@ -43,16 +50,26 @@ const nextMonthBtn = document.querySelector("#next-month");
 const summaryGrid = document.querySelector("#summary-grid");
 const lateDatesList = document.querySelector("#late-dates");
 const absentDatesList = document.querySelector("#absent-dates");
+const notificationList = document.querySelector("#notification-list");
+const notificationEmpty = document.querySelector("#notification-empty");
+const prefsMessage = document.querySelector("#prefs-message");
+const prefInputs = document.querySelectorAll("input[data-pref]");
 const emptyState = document.querySelector("#empty-state");
 
 let currentEmail = null;
+let currentUser = null;
 let students = [];
 let currentStudentIndex = 0;
 let settings = { ...DEFAULT_SETTINGS };
 let attendanceUnsubscribe = null;
 let historyUnsubscribe = null;
+let notificationUnsubscribe = null;
 let currentMonth = new Date().getMonth();
 let currentYear = new Date().getFullYear();
+let parentDocRef = null;
+let parentPrefs = { ...DEFAULT_PARENT_PREFS };
+let prefsSaving = false;
+let todayRefreshTimer = null;
 
 // Hide page content until auth resolves
 document.body.style.visibility = "hidden";
@@ -64,6 +81,7 @@ onAuthStateChanged(auth, async (user) => {
     return;
   }
 
+  currentUser = user;
   currentEmail = user.email.toLowerCase();
   const maskedEmail = maskEmail(currentEmail);
   parentEmailEl.textContent = maskedEmail.includes("\u2022") ? maskedEmail : "\u2014";
@@ -71,8 +89,11 @@ onAuthStateChanged(auth, async (user) => {
   mainContent.hidden = false;
   pageFooter.hidden = false;
 
+  await ensureParentDocument(user);
+  renderPreferences();
   await loadSettings();
   await loadStudents();
+  startTodayRefreshTimer();
 });
 
 // Sign out handler
@@ -107,6 +128,127 @@ function cleanupListeners() {
     historyUnsubscribe();
     historyUnsubscribe = null;
   }
+  if (notificationUnsubscribe) {
+    notificationUnsubscribe();
+    notificationUnsubscribe = null;
+  }
+}
+
+window.addEventListener("pagehide", () => {
+  cleanupListeners();
+  if (todayRefreshTimer) {
+    clearInterval(todayRefreshTimer);
+    todayRefreshTimer = null;
+  }
+});
+
+// Create parents/{uid} on first parent login and load saved preferences.
+async function ensureParentDocument(user) {
+  parentDocRef = doc(db, "parents", user.uid);
+  let prefs = { ...DEFAULT_PARENT_PREFS };
+  try {
+    const snap = await getDoc(parentDocRef);
+    if (snap.exists()) {
+      prefs = normalizeParentPrefs(snap.data().prefs);
+    } else {
+      await setDoc(parentDocRef, {
+        email: currentEmail,
+        prefs: { ...DEFAULT_PARENT_PREFS },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch (error) {
+    console.error("Unable to initialize parent preferences document:", error);
+    try {
+      const retrySnap = await getDoc(parentDocRef);
+      if (retrySnap.exists()) {
+        prefs = normalizeParentPrefs(retrySnap.data().prefs);
+      }
+    } catch (retryError) {
+      console.error("Unable to load parent preferences:", retryError);
+    }
+  }
+  parentPrefs = prefs;
+}
+
+function renderPreferences() {
+  prefInputs.forEach((input) => {
+    const key = input.dataset.pref;
+    if (!key) return;
+    if (key === "push") {
+      input.checked = true;
+      input.disabled = true;
+      return;
+    }
+    input.checked = parentPrefs[key] === true;
+    input.disabled = prefsSaving;
+  });
+}
+
+function readPreferencesFromControls() {
+  const next = { ...parentPrefs };
+  prefInputs.forEach((input) => {
+    const key = input.dataset.pref;
+    if (!key || key === "push") return;
+    next[key] = Boolean(input.checked);
+  });
+  // Push stays true (channel not processed in Task A) and is displayed disabled.
+  next.push = true;
+  return normalizeParentPrefs(next);
+}
+
+async function savePreferences() {
+  if (prefsSaving || !parentDocRef) return;
+  const nextPrefs = readPreferencesFromControls();
+  prefsSaving = true;
+  parentPrefs = nextPrefs;
+  renderPreferences();
+  if (prefsMessage) {
+    prefsMessage.textContent = "Saving preferences…";
+    prefsMessage.style.color = "var(--color-text-muted)";
+  }
+  try {
+    await setDoc(parentDocRef, {
+      prefs: nextPrefs,
+      updatedAt: serverTimestamp()
+    }, { merge: true });
+    if (prefsMessage) {
+      prefsMessage.textContent = "Preferences saved.";
+      prefsMessage.style.color = "#28745e";
+    }
+  } catch (error) {
+    console.error("Unable to save parent preferences:", error);
+    if (prefsMessage) {
+      prefsMessage.textContent = "Could not save preferences. Please try again.";
+      prefsMessage.style.color = "#b42318";
+    }
+  } finally {
+    prefsSaving = false;
+    renderPreferences();
+  }
+}
+
+prefInputs.forEach((input) => {
+  if (input.dataset.pref === "push") {
+    input.disabled = true;
+    return;
+  }
+  input.addEventListener("change", savePreferences);
+});
+
+function startTodayRefreshTimer() {
+  if (todayRefreshTimer) clearInterval(todayRefreshTimer);
+  todayRefreshTimer = setInterval(() => {
+    if (document.visibilityState === "hidden") return;
+    if (currentStudentIndex >= students.length) return;
+    if (tabPanels.today.hidden) return;
+    if (attendanceUnsubscribe) {
+      attendanceUnsubscribe();
+      attendanceUnsubscribe = null;
+    }
+    void loadTodayAttendance();
+  }, 60_000);
 }
 
 // Load school settings
@@ -116,11 +258,14 @@ async function loadSettings() {
     const snap = await getDoc(settingsRef);
     if (snap.exists()) {
       settings = { ...DEFAULT_SETTINGS, ...snap.data() };
+    } else {
+      settings = { ...DEFAULT_SETTINGS };
     }
   } catch (error) {
     console.error("Failed to load settings:", error);
     settings = { ...DEFAULT_SETTINGS };
   }
+  setSchoolNameFromSettings(settings);
 }
 
 // Load approved children for this guardian
@@ -200,6 +345,7 @@ async function switchChild(index) {
   await loadTodayAttendance();
   await loadHistoryAttendance();
   await loadSummaryAttendance();
+  await loadNotificationHistory();
 }
 
 function switchTab(tabName) {
@@ -275,18 +421,23 @@ async function loadTodayAttendance() {
       if (millis) withdrawnLogDay = logDayFromMillis(millis);
     }
 
+    const timeInDoc = attendanceDocs.find(d => d.type === "time_in");
+    const timeOutDoc = attendanceDocs.find(d => d.type === "time_out");
+    const timeInMillis = timeInDoc?.createdAt?.toMillis
+      ? timeInDoc.createdAt.toMillis()
+      : (timeInDoc?.createdAt?.seconds ? timeInDoc.createdAt.seconds * 1000 : null);
+    const timeOutMillis = timeOutDoc?.createdAt?.toMillis
+      ? timeOutDoc.createdAt.toMillis()
+      : (timeOutDoc?.createdAt?.seconds ? timeOutDoc.createdAt.seconds * 1000 : null);
+
     const status = getDayStatus({
       logDay,
       settings,
       approvedLogDay,
       withdrawnLogDay,
-      timeInMillis: attendanceDocs.find(d => d.type === "time_in")?.createdAt?.toMillis
-        ? attendanceDocs.find(d => d.type === "time_in").createdAt.toMillis()
-        : null,
-      timeOutMillis: attendanceDocs.find(d => d.type === "time_out")?.createdAt?.toMillis
-        ? attendanceDocs.find(d => d.type === "time_out").createdAt.toMillis()
-        : null,
-      nowMillis
+      timeInMillis,
+      timeOutMillis,
+      nowMillis: Date.now()
     });
 
     renderTodayStatus(student, attendanceDocs, status);
@@ -318,7 +469,8 @@ function renderTodayStatus(student, attendanceDocs, status) {
   }
   headerRow.appendChild(nameEl);
 
-  const display = getStatusDisplay(status.status);
+  const hasTimeOut = attendanceDocs.some(d => d.type === "time_out");
+  const display = getParentTodayDisplay({ status: status.status, hasTimeOut });
   const chip = document.createElement("span");
   chip.className = `chip ${display.className}`;
   chip.textContent = display.text;
@@ -347,9 +499,9 @@ function renderTodayStatus(student, attendanceDocs, status) {
       item.className = isTimeIn
         ? "parent-today-detail parent-today-detail--in"
         : "parent-today-detail parent-today-detail--out";
-      const typeLabel = isTimeIn ? "Arrived" : "Left";
+      const typeLabel = isTimeIn ? "Time In" : "Time Out";
       const timeStr = formatManilaTime(att.createdAt?.toMillis ? att.createdAt.toMillis() : (att.createdAt?.seconds ? att.createdAt.seconds * 1000 : 0));
-      item.textContent = `${typeLabel} at ${timeStr}`;
+      item.textContent = `${typeLabel}: ${timeStr}`;
       detailsEl.appendChild(item);
     });
 
@@ -569,6 +721,121 @@ async function loadSummaryAttendance() {
     const p = document.createElement("p");
     p.textContent = "Unable to load summary.";
     summaryGrid.appendChild(p);
+  }
+}
+
+// Load latest 30 notifications for the current child, newest first.
+async function loadNotificationHistory() {
+  const student = getCurrentStudent();
+  if (!student) return;
+
+  if (notificationUnsubscribe) {
+    notificationUnsubscribe();
+    notificationUnsubscribe = null;
+  }
+  notificationList.replaceChildren();
+  notificationEmpty.hidden = true;
+  notificationEmpty.textContent = "No notifications for this child yet.";
+
+  const notificationsQuery = query(
+    collection(db, "notifications"),
+    where("guardianEmail", "==", currentEmail),
+    where("studentId", "==", student.id),
+    orderBy("createdAt", "desc"),
+    limit(30)
+  );
+
+  notificationUnsubscribe = onSnapshot(notificationsQuery, (snapshot) => {
+    const items = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+    items.sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt));
+    renderNotificationHistory(items.slice(0, 30));
+  }, (error) => {
+    console.error("Notification history listener error:", error);
+    notificationList.replaceChildren();
+    notificationEmpty.hidden = false;
+    notificationEmpty.textContent = "Unable to load notifications right now.";
+  });
+}
+
+function timestampMillis(timestamp) {
+  if (!timestamp) return 0;
+  if (typeof timestamp === "number") return timestamp;
+  if (timestamp instanceof Date) return timestamp.getTime();
+  if (typeof timestamp.toMillis === "function") return timestamp.toMillis();
+  if (typeof timestamp.seconds === "number") {
+    return timestamp.seconds * 1000 + (timestamp.nanoseconds ? Math.floor(timestamp.nanoseconds / 1000000) : 0);
+  }
+  if (typeof timestamp === "string") {
+    const parsed = new Date(timestamp).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function formatNotificationTimestamp(timestamp) {
+  const millis = timestampMillis(timestamp);
+  if (!millis) return "—";
+  return new Date(millis).toLocaleString("en-PH", {
+    timeZone: "Asia/Manila",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true
+  });
+}
+
+function notificationStatusLabel(notification) {
+  switch (notification.status) {
+    case "sent":
+      return "Emailed";
+    case "skipped":
+      return "Not sent";
+    case "failed":
+      return "Email failed";
+    case "sending":
+      return "Sending";
+    default:
+      return "";
+  }
+}
+
+function renderNotificationHistory(items) {
+  notificationList.replaceChildren();
+  if (items.length === 0) {
+    notificationEmpty.hidden = false;
+    return;
+  }
+  notificationEmpty.hidden = true;
+
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "card parent-notification-item";
+
+    const copy = document.createElement("div");
+    copy.className = "parent-notification-copy";
+
+    const typeEl = document.createElement("span");
+    typeEl.className = "parent-notification-type";
+    typeEl.textContent = NOTIFICATION_TYPE_LABELS[item.type] || item.type || "Notification";
+    copy.appendChild(typeEl);
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "parent-notification-time";
+    timeEl.textContent = formatNotificationTimestamp(item.createdAt);
+    copy.appendChild(timeEl);
+
+    row.appendChild(copy);
+
+    const statusText = notificationStatusLabel(item);
+    if (statusText) {
+      const statusEl = document.createElement("span");
+      statusEl.className = "parent-notification-status";
+      statusEl.textContent = statusText;
+      row.appendChild(statusEl);
+    }
+
+    notificationList.appendChild(row);
   }
 }
 

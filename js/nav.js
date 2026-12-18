@@ -1,6 +1,7 @@
 import { getCurrentStaff, signOutAndRedirect } from "./auth-guard.js";
-import { applySiteConfig } from "./site-config.js";
+import { applySiteConfig, setSchoolNameFromSettings } from "./site-config.js";
 import { createBrandBlock, createLogoMark } from "./brand.js";
+import { initSchoolSettings } from "./school-settings.js";
 
 /**
  * Staff navigation links configuration.
@@ -153,4 +154,9 @@ export function initStaffNav(currentPage, options = {}) {
     includeScannerButton: options.includeScannerButton ?? (currentPage !== "scanner.html"),
     onSignOut: signOutAndRedirect
   });
+
+  // Resolve settings/school.schoolName for authenticated pages.
+  initSchoolSettings().then((loaded) => {
+    setSchoolNameFromSettings(loaded);
+  }).catch(() => {});
 }

@@ -3,8 +3,10 @@ import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/
 import { app } from "./firebase-config.js";
 import { initAuthGuard, getCurrentStaff, hidePageContent, showPageContent, signOutAndRedirect } from "./auth-guard.js";
 import { requestEmail } from "./email.js";
-import { attendanceMap, notificationsMap, initEmailSweeper, stopEmailSweeper, subscribeToMaps } from "./email-sweeper.js";
-import { maskEmail } from "./site-config.js";
+import { attendanceMap, initEmailSweeper, stopEmailSweeper, subscribeToMaps, getNotificationByAttendanceId } from "./email-sweeper.js";
+import { maskEmail, setSchoolNameFromSettings } from "./site-config.js";
+import { deriveScanNotification, isNoClassLogDay } from "./notification-events.js";
+import { getSchoolSettings, initSchoolSettings } from "./school-settings.js";
 
 const db = getFirestore(app);
 const auth = getAuth(app);
@@ -61,6 +63,7 @@ let lastScannedCode = null;
 let lastScanTime = 0;
 let logsUnsubscribe = null;
 let lastAttendanceId = null;
+let lastEmailMetadata = null;
 let emailStatusUnsubscribe = null;
 let currentStaffUid = null;
 let lastGuardianName = "";
@@ -155,6 +158,10 @@ initAuthGuard().then((staff) => {
   const sweeperStatusEl = document.querySelector("#email-sweeper-status");
   initEmailSweeper(sweeperStatusEl);
 
+  initSchoolSettings().then((loaded) => {
+    setSchoolNameFromSettings(loaded);
+  }).catch(() => {});
+
   initializeScanner();
   startLogsListener();
 });
@@ -193,9 +200,15 @@ emailRetryButton.addEventListener("click", async () => {
   emailRetryButton.textContent = "Resending…";
   showEmailStatus("Sending email…", "soft");
   try {
-    const result = await requestEmail(lastAttendanceId);
+    const result = await requestEmail(lastAttendanceId, lastEmailMetadata || undefined);
     if (result && result.ok) {
-      showEmailStatus("Email sent", "green");
+      if (result.status === "skipped") {
+        showEmailStatus("Email skipped", "green");
+      } else if (result.status === "already") {
+        showEmailStatus("Email already handled", "green");
+      } else {
+        showEmailStatus("Email sent", "green");
+      }
     } else if (result && result.queued) {
       showEmailStatus("Email queued, will retry automatically", "amber", { showRetry: true });
     } else {
@@ -467,6 +480,30 @@ function isValidUUID(text) {
   return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/.test(text);
 }
 
+function timestampToMillis(timestamp) {
+  if (!timestamp) return null;
+  if (typeof timestamp === "number") return timestamp;
+  if (timestamp instanceof Date) return timestamp.getTime();
+  if (typeof timestamp.toMillis === "function") return timestamp.toMillis();
+  if (typeof timestamp.seconds === "number") {
+    return timestamp.seconds * 1000 + (timestamp.nanoseconds ? Math.floor(timestamp.nanoseconds / 1000000) : 0);
+  }
+  return null;
+}
+
+function approvedLogDayFor(student) {
+  const millis = timestampToMillis(student.approvedAt) || timestampToMillis(student.createdAt);
+  if (millis) return Math.floor((millis + 8 * 3600 * 1000) / (24 * 3600 * 1000));
+  return 0;
+}
+
+function withdrawnLogDayFor(student) {
+  if (!student || student.status !== "withdrawn") return null;
+  const millis = timestampToMillis(student.statusChangedAt);
+  if (millis) return Math.floor((millis + 8 * 3600 * 1000) / (24 * 3600 * 1000));
+  return null;
+}
+
 async function handleScanResult(studentId) {
   clearScanMessage();
   hideResultCard();
@@ -598,14 +635,48 @@ async function handleScanResult(studentId) {
     showResultCard(studentData.studentName, typeLabel, timeStr, lastGuardianName, lastGuardianEmail);
     playFeedback("success");
 
-    // Start email notification flow (only after setDoc resolved)
+    // Start email notification flow (only after setDoc resolved).
+    // The attendance record is always saved above, even on no-class days.
+    // On no-class days, deriveScanNotification returns null and no notification
+    // or email request is created.
+    const scanSettings = getSchoolSettings();
+    const createdAtMillis = timestampToMillis(newData.createdAt) || Date.now();
+    const scanEvent = deriveScanNotification({
+      studentId,
+      attendanceType: type,
+      logDay,
+      createdAtMillis,
+      settings: scanSettings,
+      approvedLogDay: approvedLogDayFor(studentData),
+      withdrawnLogDay: withdrawnLogDayFor(studentData),
+      nowMillis: Date.now()
+    });
+
+    if (!scanEvent) {
+      lastAttendanceId = null;
+      lastEmailMetadata = null;
+      showEmailStatus("No notification (no class today)", "soft");
+      return;
+    }
+
+    const emailMetadata = {
+      notificationId: scanEvent.notificationId,
+      eventType: scanEvent.type,
+      studentId,
+      logDay
+    };
     lastAttendanceId = attendanceId;
+    lastEmailMetadata = emailMetadata;
     startEmailStatusListener(attendanceId, lastGuardianName, lastGuardianEmail);
-    requestEmail(attendanceId).then((res) => {
+    requestEmail(attendanceId, emailMetadata).then((res) => {
       if (res && res.queued) {
         showEmailStatus("Email queued, will retry automatically", "amber", { showRetry: true });
-      } else if (res && res.persisted === false) {
+      } else if (res && res.persisted === false && res.invalid) {
+        showEmailStatus("Notification details could not be verified", "amber", { showRetry: false });
+      } else if (res && res.persisted === false && !res.ok) {
         showEmailStatus("Email could not be queued. Use Retry below.", "amber", { showRetry: true });
+      } else if (res && res.ok && res.status === "skipped") {
+        showEmailStatus("Email skipped", "green");
       }
     }).catch(() => {
       showEmailStatus("Email could not be queued. Use Retry below.", "amber", { showRetry: true });
@@ -855,7 +926,7 @@ function startEmailStatusListener(attendanceId, guardianName, guardianEmail) {
   const checkStatus = () => {
     if (settled) return;
 
-    const data = notificationsMap.get(attendanceId);
+    const data = getNotificationByAttendanceId(attendanceId);
     if (!data) {
       if (Date.now() - startTime > timeoutMs) {
         showEmailStatus("Email status unknown", "amber", { showRetry: true });
@@ -878,7 +949,7 @@ function startEmailStatusListener(attendanceId, guardianName, guardianEmail) {
       settled = true;
       cleanup();
     } else if (status === "skipped") {
-      showEmailStatus("Email skipped (test mode)", "green");
+      showEmailStatus("Email skipped (notifications off or test mode)", "green");
       settled = true;
       cleanup();
     } else if (status === "failed") {
@@ -1006,22 +1077,30 @@ function createLogRowWithEmailStatus(log) {
   row.appendChild(metaCell);
 
   const updateRetryButton = () => {
-    const data = notificationsMap.get(log.id);
+    const settings = getSchoolSettings();
+    if (isNoClassLogDay({
+      logDay: log.logDay,
+      settings,
+      approvedLogDay: 0,
+      nowMillis: Date.now()
+    })) {
+      retryButton.hidden = true;
+      return;
+    }
+    const data = getNotificationByAttendanceId(log.id);
     if (!data) {
       retryButton.hidden = false;
       return;
     }
     const status = data.status;
     const attempts = data.attempts || 1;
-    const updatedAt = data.updatedAt?.toDate ? data.updatedAt.toDate() : null;
+    const updatedAtMillis = timestampToMillis(data.updatedAt);
 
     if (status === "failed") {
-      const isStaleSending = status === "sending" && updatedAt && (Date.now() - updatedAt.getTime()) > 125000;
-      if (attempts < 3 || isStaleSending) {
-        retryButton.hidden = false;
-      } else {
-        retryButton.hidden = true;
-      }
+      retryButton.hidden = !(attempts < 3);
+    } else if (status === "sending") {
+      const isStaleSending = updatedAtMillis && (Date.now() - updatedAtMillis) > 125000;
+      retryButton.hidden = !(isStaleSending && attempts < 3);
     } else {
       retryButton.hidden = true;
     }
