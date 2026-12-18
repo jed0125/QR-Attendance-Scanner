@@ -5,6 +5,9 @@ import { initStaffNav } from "./nav.js";
 import { DEFAULT_SETTINGS } from "./school-calendar.js";
 import { downloadCsv } from "./csv.js";
 import { formatGuardianPhone } from "./phone.js";
+import { SCHOOL_NAME } from "./site-config.js";
+import { createLogoImage } from "./brand.js";
+import { renderQrCode } from "./qr-card.js";
 
 const db = getFirestore(app);
 
@@ -26,6 +29,8 @@ const exportCsvButton = document.querySelector("#export-csv-button");
 const qrCodeContainer = document.querySelector("#qr-code");
 const qrStudentName = document.querySelector("#qr-student-name");
 const qrGradeSection = document.querySelector("#qr-grade-section");
+const qrSchoolName = document.querySelector("#qr-card-school-name");
+const qrCardLogo = document.querySelector("#qr-card-logo");
 const qrDialog = document.querySelector("#qr-dialog");
 const qrDialogClose = document.querySelector("#qr-dialog-close");
 const qrDownloadPng = document.querySelector("#qr-download-png");
@@ -237,17 +242,10 @@ exportCsvButton.addEventListener("click", () => {
 // --- QR code (single student) ---
 
 function renderQr(container, text) {
-  container.replaceChildren();
-  if (typeof window.QRCode !== "function") {
-    throw new Error("The QR code library did not load.");
-  }
-  new window.QRCode(container, {
-    text,
+  return renderQrCode(container, text, {
     width: 256,
     height: 256,
-    colorDark: "#10231d",
-    colorLight: "#ffffff",
-    correctLevel: window.QRCode.CorrectLevel.M
+    colorDark: "#10231d"
   });
 }
 
@@ -267,8 +265,12 @@ function downloadQrPng(container, filename) {
 
 function showStudentQr(student) {
   renderQr(qrCodeContainer, student.id);
+  if (qrSchoolName) qrSchoolName.textContent = SCHOOL_NAME;
   qrStudentName.textContent = student.studentName || "\u2014";
   qrGradeSection.textContent = student.gradeSection || "\u2014";
+  if (qrCardLogo && qrCardLogo.childElementCount === 0) {
+    qrCardLogo.appendChild(createLogoImage("id-card__logo-img"));
+  }
   qrDialog.showModal();
 
   const currentId = student.id;
@@ -292,55 +294,100 @@ printQrCardsButton.addEventListener("click", () => {
   printQrCards([...selectedIds]);
 });
 
-function printQrCards(ids) {
-  const schoolName = settings.schoolName || settings.name || "School";
-  printSchoolName.textContent = schoolName;
-  qrCardsGrid.replaceChildren();
+// Build the shared ID-card markup for both the dialog preview and printed cards.
+// Shows ONLY logo, school name, QR, student name, and grade/section.
+function createQrCard(student, qrContainerId) {
+  const card = document.createElement("div");
+  card.className = "id-card";
 
+  const header = document.createElement("div");
+  header.className = "id-card__header";
+
+  const headerContent = document.createElement("div");
+  headerContent.className = "id-card__header-content";
+
+  const logo = document.createElement("span");
+  logo.className = "id-card__logo";
+  logo.setAttribute("aria-hidden", "true");
+  logo.appendChild(createLogoImage("id-card__logo-img"));
+  headerContent.appendChild(logo);
+
+  const schoolInfo = document.createElement("div");
+  schoolInfo.className = "id-card__school-info";
+
+  const schoolName = document.createElement("div");
+  schoolName.className = "id-card__school-name";
+  schoolName.textContent = SCHOOL_NAME;
+  schoolInfo.appendChild(schoolName);
+
+  const idLabel = document.createElement("span");
+  idLabel.className = "id-card__id-label";
+  idLabel.textContent = "Attendance ID";
+  schoolInfo.appendChild(idLabel);
+
+  headerContent.appendChild(schoolInfo);
+  header.appendChild(headerContent);
+  card.appendChild(header);
+
+  const body = document.createElement("div");
+  body.className = "id-card__body";
+
+  const qrContainer = document.createElement("div");
+  qrContainer.className = "id-card__qr";
+  qrContainer.id = qrContainerId;
+  body.appendChild(qrContainer);
+
+  const nameEl = document.createElement("p");
+  nameEl.className = "id-card__student-name";
+  nameEl.textContent = student.studentName || "\u2014";
+  body.appendChild(nameEl);
+
+  const gradeEl = document.createElement("p");
+  gradeEl.className = "id-card__grade";
+  gradeEl.textContent = student.gradeSection || "\u2014";
+  body.appendChild(gradeEl);
+
+  card.appendChild(body);
+  return { card, qrContainer };
+}
+
+async function printQrCards(ids) {
   const validIds = ids.filter((id) => studentMap.has(id));
   if (validIds.length === 0) {
     showStatus("No valid students to print.", true);
     return;
   }
 
+  printSchoolName.textContent = SCHOOL_NAME;
+  qrCardsGrid.replaceChildren();
   document.body.classList.add("printing-qr-cards");
 
+  const logoPromises = [];
   for (const id of validIds) {
     const student = studentMap.get(id);
 
-    const card = document.createElement("div");
-    card.className = "qr-card";
+    const cutCard = document.createElement("div");
+    cutCard.className = "qr-card";
 
-    const qrDiv = document.createElement("div");
-    qrDiv.className = "qr-card__qr";
-    const qrInner = document.createElement("div");
-    qrInner.id = `qr-print-${id}`;
-    qrDiv.appendChild(qrInner);
-    card.appendChild(qrDiv);
-
-    const nameDiv = document.createElement("div");
-    nameDiv.className = "qr-card__name";
-    nameDiv.textContent = student.studentName || "\u2014";
-    card.appendChild(nameDiv);
-
-    const gradeDiv = document.createElement("div");
-    gradeDiv.className = "qr-card__grade";
-    gradeDiv.textContent = student.gradeSection || "\u2014";
-    card.appendChild(gradeDiv);
-
-    qrCardsGrid.appendChild(card);
+    const { card, qrContainer } = createQrCard(student, `qr-print-${id}`);
+    cutCard.appendChild(card);
+    qrCardsGrid.appendChild(cutCard);
 
     try {
-      renderQr(qrInner, id);
+      const result = renderQr(qrContainer, id);
+      if (result && result.logoPromise) logoPromises.push(result.logoPromise);
     } catch (error) {
       console.error("QR render failed:", error);
     }
   }
 
-  window.print();
-
-  document.body.classList.remove("printing-qr-cards");
-  qrCardsGrid.replaceChildren();
+  try {
+    await Promise.allSettled(logoPromises);
+    window.print();
+  } finally {
+    document.body.classList.remove("printing-qr-cards");
+    qrCardsGrid.replaceChildren();
+  }
 }
 
 function showStatus(message, isError = false) {

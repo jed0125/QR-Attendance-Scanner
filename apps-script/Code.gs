@@ -7,6 +7,7 @@
  *   - EMAIL_DRY_RUN: 'true' to skip actual sending (for testing)
  *   - SENDER_NAME: Display name used as the email sender (default "School Attendance")
  *   - SCHOOL_NAME: Display name of the school (default "the school")
+ *   - SCHOOL_PHONE: Optional school phone number shown in departure emails
  *   - REPLY_TO: Optional reply-to email address
  */
 
@@ -430,38 +431,61 @@ function sendAttendanceEmail(studentName, guardianEmail, type, createdAt, guardi
     // Optional reply-to from Script Property
     const replyTo = PropertiesService.getScriptProperties().getProperty('REPLY_TO') || null;
 
-    // Format date and time in Asia/Manila
-    const manilaDate = formatInTimeZone(createdAt, 'Asia/Manila', 'MMMM d, yyyy');
-    const manilaTime = formatInTimeZone(createdAt, 'Asia/Manila', 'h:mm a');
+    // Optional school phone from Script Property (shown in departure emails)
+    const schoolPhone = (PropertiesService.getScriptProperties().getProperty('SCHOOL_PHONE') || '').trim();
 
-    // Safe default for guardian name
-    const effectiveGuardianName = guardianName || 'Parent or Guardian';
+    // Format time and day in Asia/Manila
+    const manilaTime = formatInTimeZone(createdAt, 'Asia/Manila', 'h:mm a');
+    const manilaDay = formatInTimeZone(createdAt, 'Asia/Manila', 'EEE MMM d');
 
     // Subject: short and specific, no exclamation marks, no ALL CAPS, no promotional words
     // Format: "Attendance: {Student name} arrived at school, 7:45 AM"
     const subject = 'Attendance: ' + studentName + ' ' + actionPhrase + ', ' + manilaTime;
 
-    // Plain-text body
-    const textBody = 'Dear ' + effectiveGuardianName + ', this is a notice from ' + schoolName +
-      ' that your child, ' + studentName + ', ' + actionPhrase + ' on ' +
-      manilaDate + ' at ' + manilaTime + '.\n\n' +
-      'You receive this because you registered ' + studentName + ' for attendance notifications. To stop them, reply to this email or contact the school office.';
+    const statusLabel = isTimeIn ? 'ARRIVED' : 'LEFT';
+    const actionVerb = isTimeIn ? 'entered' : 'left';
+
+    // Wording: identical in plain-text and HTML versions.
+    const sentence = studentName + ' ' + actionVerb + ' ' + schoolName +
+      ' at ' + manilaTime + ', ' + manilaDay + '.';
+    const phoneSentence = (!isTimeIn && schoolPhone)
+      ? ' Questions? Call ' + schoolPhone + '.'
+      : '';
+    const textBody = statusLabel + '  ' + sentence + phoneSentence;
 
     // HTML-escape all dynamic values
     const escapedStudent = escapeHtml(studentName);
-    const escapedGuardian = escapeHtml(effectiveGuardianName);
     const escapedSchool = escapeHtml(schoolName);
-    const escapedActionPhrase = escapeHtml(actionPhrase);
-    const escapedDate = escapeHtml(manilaDate);
     const escapedTime = escapeHtml(manilaTime);
+    const escapedDay = escapeHtml(manilaDay);
+    const escapedPhone = escapeHtml(schoolPhone);
 
-    // Simple HTML body: same text as plain-text, inline CSS only, no images, no tracking, no buttons, no links
+    const chipBackground = isTimeIn ? '#DDF1E3' : '#FDEBC8';
+    const chipColor = isTimeIn ? '#1B6B34' : '#8A4A0B';
+    const footerWording = replyTo
+      ? 'This is an automated message from ' + escapedSchool +
+        '. You can reply to this email to contact the school office for anything else.'
+      : 'This is an automated message from ' + escapedSchool +
+        '. Please do not reply; contact your child\'s adviser or the school office for anything else.';
+    const phoneHtml = (!isTimeIn && schoolPhone)
+      ? '<p style="margin:12px 0 0;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#0B2A14;">Questions? Call ' + escapedPhone + '.</p>'
+      : '';
+
+    // Email-safe HTML card: inline CSS only, no images, no external fonts, no links, no tracking.
+    const fontStack = '-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif';
     const htmlBody = '<!DOCTYPE html>' +
-      '<html lang="en"><head><meta charset="utf-8"></head>' +
-      '<body style="margin:0;padding:24px;background-color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;color:#12263A;font-size:16px;line-height:1.5;">' +
-      '<p style="margin:0 0 16px;">Dear ' + escapedGuardian + ', this is a notice from ' + escapedSchool + ' that your child, ' + escapedStudent + ', ' + escapedActionPhrase + ' on ' + escapedDate + ' at ' + escapedTime + '.</p>' +
-      '<p style="margin:0;font-size:14px;color:#55697E;">You receive this because you registered ' + escapedStudent + ' for attendance notifications. To stop them, reply to this email or contact the school office.</p>' +
-      '</body></html>';
+      '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>' +
+      '<body style="margin:0;padding:24px 12px;background-color:#F6F3EC;font-family:' + fontStack + ';color:#0B2A14;">' +
+      '<div style="width:100%;max-width:560px;margin:0 auto;box-sizing:border-box;">' +
+      '<div style="background-color:#FFFFFF;border:1px solid #E4DFD0;border-radius:18px;overflow:hidden;">' +
+      '<div style="background-color:#0F4A24;padding:20px 24px 16px;border-bottom:4px solid #F5B400;color:#FFFFFF;font-family:' + fontStack + ';font-size:18px;font-weight:700;line-height:1.3;">' + escapedSchool + '</div>' +
+      '<div style="padding:24px;">' +
+      '<span style="display:inline-block;padding:6px 12px;border-radius:999px;background-color:' + chipBackground + ';color:' + chipColor + ';font-family:' + fontStack + ';font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;line-height:1.2;">' + statusLabel + '</span>' +
+      '<p style="margin:16px 0 0;font-family:' + fontStack + ';font-size:18px;font-weight:600;line-height:1.5;color:#0B2A14;">' + escapedStudent + ' ' + actionVerb + ' ' + escapedSchool + ' at ' + escapedTime + ', ' + escapedDay + '.</p>' +
+      phoneHtml +
+      '</div>' +
+      '<div style="padding:16px 24px 20px;border-top:1px solid #E4DFD0;color:#5B6B5F;font-family:' + fontStack + ';font-size:12px;line-height:1.5;">' + footerWording + '</div>' +
+      '</div></div></body></html>';
 
     const mailOptions = {
       to: guardianEmail,

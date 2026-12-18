@@ -3,14 +3,11 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#0B1722">
+    <meta name="theme-color" content="#08170E">
     <title>Gate Scanner — School attendance</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2228%22%20height%3D%2228%22%20viewBox%3D%220%200%2028%2028%22%20fill%3D%22none%22%20stroke%3D%22%237FD6BE%22%20stroke-width%3D%222%22%3E%3Crect%20x%3D%223%22%20y%3D%223%22%20width%3D%228%22%20height%3D%228%22%20rx%3D%221%22%2F%3E%3Crect%20x%3D%2217%22%20y%3D%223%22%20width%3D%228%22%20height%3D%228%22%20rx%3D%221%22%2F%3E%3Crect%20x%3D%223%22%20y%3D%2217%22%20width%3D%228%22%20height%3D%228%22%20rx%3D%221%22%2F%3E%3Cpath%20d%3D%22M17%2017h3v3h-3zM22%2022h3M22%2017v2%22%2F%3E%3C%2Fsvg%3E">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;700&family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="icon" type="image/png" href="img/school-logo.png">
     <link rel="stylesheet" href="css/styles.css">
-<script
+    <script
       src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"
       referrerpolicy="no-referrer"
       defer
@@ -21,126 +18,177 @@
   <body class="page-scanner">
     <header class="scanner-header" role="banner">
       <div class="scanner-header-inner">
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <svg class="logo-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <div class="scanner-brand" aria-label="Gate scanner">
+          <img
+            class="brand-logo scanner-logo"
+            id="scanner-logo"
+            src="img/school-logo.png"
+            alt=""
+            width="48"
+            height="48"
+            decoding="async"
+          >
+          <svg class="scanner-logo-fallback" id="scanner-logo-fallback" width="48" height="48" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" hidden>
             <rect x="3" y="3" width="8" height="8" rx="1"/>
             <rect x="17" y="3" width="8" height="8" rx="1"/>
             <rect x="3" y="17" width="8" height="8" rx="1"/>
             <path d="M17 17h3v3h-3zM22 22h3M22 17v2"/>
           </svg>
-          <div>
-            <span class="school-name" style="font-size: 0.875rem; font-weight: 500; display: block; line-height: 1.2;"></span>
-            <div class="scanner-eyebrow">GATE SCANNER</div>
-            <div class="scanner-teacher" id="staff-name">Teacher</div>
+          <div class="scanner-brand-copy">
+            <span class="scanner-eyebrow">Gate Scanner</span>
+            <span class="scanner-teacher" id="staff-name">Teacher</span>
           </div>
         </div>
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <a href="dashboard.html" class="nav-link" style="color: #B9C7D6;">Dashboard</a>
-          <button type="button" class="btn btn-outline" id="signout-button" style="color: #ffffff; border-color: rgba(255, 255, 255, 0.4); font-size: 0.875rem; padding: 6px 14px;">Sign out</button>
+        <div class="scanner-header-actions">
+          <a class="btn btn-outline scanner-header-button scanner-dashboard" href="dashboard.html">Dashboard</a>
+          <button type="button" class="btn btn-outline scanner-header-button scanner-signout" id="signout-button">Sign out</button>
         </div>
       </div>
     </header>
 
-    <main class="page-shell" id="main-content" hidden style="padding-top: 16px;">
-      <section class="scanner-section" aria-labelledby="scanner-heading">
+    <main class="scanner-shell" id="main-content" hidden>
+      <section class="scanner-controls" aria-labelledby="scanner-heading">
         <h2 id="scanner-heading" class="visually-hidden">Gate Scanner</h2>
 
-        <!-- Segmented Mode Control -->
         <div class="scanner-segmented" role="group" aria-label="Scan mode">
           <button
             type="button"
-            class="segmented__button"
+            class="segmented__button scanner-mode-button"
             id="time-in-button"
             aria-pressed="true"
             data-mode="time_in"
           >
-            Time In
+            <svg class="scanner-mode-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 16V4"/>
+              <path d="M7 10h9"/>
+              <path d="m13 6 4 4-4 4"/>
+            </svg>
+            <span>Time in</span>
           </button>
           <button
             type="button"
-            class="segmented__button"
+            class="segmented__button scanner-mode-button"
             id="time-out-button"
             aria-pressed="false"
             data-mode="time_out"
           >
-            Time Out
+            <svg class="scanner-mode-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 16V4"/>
+              <path d="M4 10h9"/>
+              <path d="m9 6-4 4 4 4"/>
+            </svg>
+            <span>Time out</span>
           </button>
         </div>
 
-        <p class="email-sweeper-status" id="email-sweeper-status" role="status" aria-live="polite" style="font-size: 0.8125rem; color: #B9C7D6; text-align: center; margin: 4px 0 10px;">Emails: all sent</p>
+        <p class="email-sweeper-status scanner-email-status" id="email-sweeper-status" role="status" aria-live="polite">Emails: all sent</p>
+      </section>
 
-        <!-- Camera Panel with Corner Brackets & Scan Line -->
-        <div class="camera-area">
+      <section class="camera-area" aria-label="Camera view for QR code scanning">
+        <div class="scan-mode-pill" id="scan-mode-pill" data-mode="time_in">
+          <span class="scan-mode-pill__dot" aria-hidden="true"></span>
+          <span id="scan-mode-pill-text">Scanning arrivals</span>
+        </div>
+
+        <div class="camera-frame">
           <div class="camera-view" id="camera-view" aria-label="Camera view for QR code scanning"></div>
           <div class="scanner-overlay" aria-hidden="true">
-            <svg class="scanner-corners-svg" viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round">
+            <svg class="scanner-corners-svg" viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
               <path d="M 6 18 L 6 6 L 18 6" />
               <path d="M 82 6 L 94 6 L 94 18" />
               <path d="M 6 82 L 6 94 L 18 94" />
               <path d="M 82 94 L 94 94 L 94 82" />
             </svg>
-            <div class="scan-line"></div>
-          </div>
-          <p class="scan-caption">Point the camera at the student's QR</p>
-        </div>
-
-        <!-- Small Outline Camera Switch Button -->
-        <div class="camera-controls">
-          <button type="button" class="btn btn-outline btn-sm" id="camera-switch-button" style="color: #B9C7D6; border-color: rgba(185, 199, 214, 0.4);">
-            Switch to front camera
-          </button>
-        </div>
-
-        <p class="form-message" id="scan-message" role="status" aria-live="polite" style="text-align: center;"></p>
-
-        <section class="card" aria-labelledby="scanner-options-title" style="margin-top: 20px;">
-          <h2 id="scanner-options-title">Can't scan? Enter LRN</h2>
-          <form id="student-id-form">
-            <div class="field">
-              <label for="student-id-input">LRN (12 digits)</label>
-              <input
-                type="text"
-                id="student-id-input"
-                inputmode="numeric"
-                maxlength="12"
-                autocomplete="off"
-                required
-                aria-describedby="student-id-error"
-              >
-              <p class="field-error" id="student-id-error"></p>
+            <div class="scan-area">
+              <span class="scan-line"></span>
             </div>
-            <button type="submit" class="btn btn-primary">Submit LRN</button>
-          </form>
-          <div class="field" style="margin-top: 16px;">
-            <label for="qr-image-input">Scan from QR image</label>
-            <input type="file" id="qr-image-input" accept="image/*">
           </div>
-          <p class="form-message" id="scanner-options-message" role="status" aria-live="polite"></p>
-        </section>
+        </div>
 
-        <!-- Result Card (White / Rejection Variants) -->
-        <div class="scanner-result-card" id="result-card" hidden>
-          <div class="result-card__label" id="result-label">LAST SCAN</div>
-          <div class="result-card__head">
-            <span class="chip chip--present" id="result-chip">TIME IN</span>
-            <span class="result-card__time" id="result-time"></span>
+        <p class="scan-caption">Hold the student's QR inside the frame</p>
+      </section>
+
+      <div class="camera-controls">
+        <button type="button" class="btn btn-outline scanner-camera-switch btn-sm" id="camera-switch-button">
+          Switch to front camera
+        </button>
+      </div>
+
+      <p class="form-message scanner-scan-message" id="scan-message" role="status" aria-live="polite"></p>
+
+      <div class="scanner-result-card" id="result-card" hidden>
+        <p class="result-card__label" id="result-label">LAST SCAN</p>
+
+        <div class="result-card__identity">
+          <span class="avatar scanner-result-avatar" id="result-avatar" aria-hidden="true"></span>
+          <span class="result-card__reject-icon" id="result-icon" aria-hidden="true" hidden></span>
+          <div class="result-card__copy">
+            <p class="result-card__action" id="result-action"></p>
+            <h3 class="result-card__name" id="result-text"></h3>
           </div>
-          <h3 class="result-card__name" id="result-text"></h3>
+          <span class="chip chip--green" id="result-chip">TIME IN</span>
+        </div>
+
+        <hr class="result-card__divider">
+
+        <div class="result-card__email-row">
           <p class="result-card__status-line" id="email-status" hidden></p>
+          <button type="button" class="btn btn-outline btn-sm scanner-email-retry" id="email-retry-button" hidden>Resend email</button>
+        </div>
+      </div>
+
+      <section class="scanner-tiles" aria-label="Today at the gate">
+        <div class="scanner-tile">
+          <span class="scanner-tile__value" id="tile-in-school">0</span>
+          <span class="scanner-tile__label">In school</span>
+        </div>
+        <div class="scanner-tile">
+          <span class="scanner-tile__value" id="tile-left">0</span>
+          <span class="scanner-tile__label">Left</span>
+        </div>
+        <div class="scanner-tile">
+          <span class="scanner-tile__value" id="tile-scans">0</span>
+          <span class="scanner-tile__label">Scans today</span>
         </div>
       </section>
 
-      <!-- Earlier Today Section -->
+      <section class="scanner-options-card" aria-labelledby="scanner-options-title">
+        <h2 id="scanner-options-title">No camera? Test options</h2>
+        <p class="scanner-options-intro">Use the student's LRN or pick a QR image from this device.</p>
+
+        <form id="student-id-form">
+          <div class="field">
+            <label for="student-id-input">LRN (12 digits)</label>
+            <input
+              type="text"
+              id="student-id-input"
+              inputmode="numeric"
+              maxlength="12"
+              autocomplete="off"
+              required
+              aria-describedby="student-id-error"
+            >
+            <p class="field-error" id="student-id-error"></p>
+          </div>
+          <button type="submit" class="btn btn-secondary">Submit LRN</button>
+        </form>
+
+        <div class="field scanner-file-field">
+          <label for="qr-image-input">Scan from QR image</label>
+          <input type="file" id="qr-image-input" accept="image/*">
+        </div>
+        <p class="form-message" id="scanner-options-message" role="status" aria-live="polite"></p>
+      </section>
+
       <section class="earlier-today-section" aria-labelledby="logs-title">
-        <h2 id="logs-title" class="earlier-today-title">EARLIER TODAY</h2>
+        <h2 id="logs-title" class="earlier-today-title">Earlier today</h2>
         <p class="form-message" id="logs-message" role="status" aria-live="polite"></p>
-        <div class="table-wrapper" style="width: 100%; overflow-x: auto;">
+        <div class="earlier-today-list">
           <table class="earlier-today-table" id="logs-table">
             <thead>
               <tr>
                 <th scope="col">Student</th>
-                <th scope="col">Time</th>
-                <th scope="col">Status</th>
+                <th scope="col">Time and email</th>
               </tr>
             </thead>
             <tbody id="logs-body">
@@ -148,11 +196,11 @@
             </tbody>
           </table>
         </div>
-        <p class="empty-state" id="logs-empty-state" style="color: #7A90A4;" hidden>No attendance logs for today</p>
+        <p class="empty-state earlier-empty-state" id="logs-empty-state" hidden>No attendance logs for today</p>
       </section>
     </main>
 
-    <footer class="page-footer" id="page-footer" hidden style="color: #7A90A4; border-color: rgba(195, 206, 218, 0.15);">
+    <footer class="page-footer scanner-footer" id="page-footer" hidden>
       Your information is used for school attendance purposes.
     </footer>
   </body>

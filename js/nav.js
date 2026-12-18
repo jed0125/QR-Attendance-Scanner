@@ -1,65 +1,69 @@
 import { getCurrentStaff, signOutAndRedirect } from "./auth-guard.js";
 import { applySiteConfig } from "./site-config.js";
+import { createBrandBlock, createLogoMark } from "./brand.js";
 
 /**
  * Staff navigation links configuration.
  * Each link has: href, label, isAdminOnly (optional)
  */
 export const NAV_LINKS = [
-  { href: "dashboard.html", label: "Dashboard", isAdminOnly: false },
-  { href: "scanner.html", label: "Scanner", isAdminOnly: false },
+  { href: "dashboard.html", label: "Today", isAdminOnly: false },
   { href: "approvals.html", label: "Approvals", isAdminOnly: false },
   { href: "students.html", label: "Students", isAdminOnly: false },
   { href: "reports.html", label: "Reports", isAdminOnly: false },
-  { href: "backup.html", label: "Backup", isAdminOnly: true },
-  { href: "settings.html", label: "Settings", isAdminOnly: true }
+  { href: "settings.html", label: "Settings", isAdminOnly: true },
+  { href: "backup.html", label: "Backup", isAdminOnly: true }
 ];
 
-export function createLogoMark() {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("width", "28");
-  svg.setAttribute("height", "28");
-  svg.setAttribute("viewBox", "0 0 28 28");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("aria-hidden", "true");
-  svg.className = "logo-mark";
-
-  for (const [x, y] of [[3, 3], [17, 3], [3, 17]]) {
-    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    rect.setAttribute("x", String(x));
-    rect.setAttribute("y", String(y));
-    rect.setAttribute("width", "8");
-    rect.setAttribute("height", "8");
-    rect.setAttribute("rx", "1");
-    svg.appendChild(rect);
-  }
-
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", "M17 17h3v3h-3zM22 22h3M22 17v2");
-  svg.appendChild(path);
-
-  return svg;
-}
+// Re-exported so existing imports keep working.
+export { createLogoMark };
 
 /**
- * Build the shared staff nav bar into a container.
- * This is the one place to edit the staff navigation.
+ * Build the shared staff header + nav into a header container.
+ * This is the one place to edit the staff header/navigation.
  * Built with createElement and textContent only (no innerHTML).
  *
- * @param {HTMLElement} container - element with class "nav-bar"
+ * @param {HTMLElement} headerContainer - element with class "site-header"
  * @param {Object} options
  * @param {string} options.currentPage - current page href, e.g. "dashboard.html"
- * @param {boolean} options.includeScannerButton - show mint "Open scanner" button
+ * @param {boolean} options.includeScannerButton - show yellow "Open scanner" button
  * @param {Function} options.onSignOut - sign out callback
  */
-export function buildNavBar(container, { currentPage, includeScannerButton = true, onSignOut }) {
-  container.replaceChildren();
+export function buildStaffHeader(headerContainer, { currentPage, includeScannerButton = true, onSignOut }) {
+  if (!headerContainer) return;
+
+  // Preserve the page-specific title/subtitle already in the page header.
+  const existingTitle = headerContainer.querySelector(".page-title")?.textContent?.trim() || "";
+  const existingSubtitle = headerContainer.querySelector(".subtitle")?.textContent?.trim() || "";
+
+  headerContainer.replaceChildren();
+  headerContainer.classList.remove("site-header--public");
 
   const staff = getCurrentStaff();
 
-  // Links (role-filtered)
+  const inner = document.createElement("div");
+  inner.className = "site-header-inner";
+
+  const top = document.createElement("div");
+  top.className = "site-header-top";
+
+  const { brand, copy } = createBrandBlock();
+
+  if (existingTitle) {
+    const pageTitle = document.createElement("h1");
+    pageTitle.className = "page-title";
+    pageTitle.id = "page-title";
+    pageTitle.textContent = existingTitle;
+    copy.appendChild(pageTitle);
+  }
+
+  top.appendChild(brand);
+
+  // Nav
+  const nav = document.createElement("nav");
+  nav.className = "nav-bar";
+  nav.setAttribute("aria-label", "Staff navigation");
+
   const links = NAV_LINKS.filter(
     (link) => !link.isAdminOnly || (staff && staff.role === "admin")
   );
@@ -70,7 +74,7 @@ export function buildNavBar(container, { currentPage, includeScannerButton = tru
       sep.className = "nav-separator";
       sep.setAttribute("aria-hidden", "true");
       sep.textContent = "·";
-      container.appendChild(sep);
+      nav.appendChild(sep);
     }
 
     const isActive = link.href === currentPage;
@@ -81,23 +85,23 @@ export function buildNavBar(container, { currentPage, includeScannerButton = tru
     if (isActive) {
       a.setAttribute("aria-current", "page");
     }
-    container.appendChild(a);
+    nav.appendChild(a);
   });
 
-  // Mint "Open scanner" button
+  // Yellow "Open scanner" button
   if (includeScannerButton) {
     const sep = document.createElement("span");
     sep.className = "nav-separator";
     sep.setAttribute("aria-hidden", "true");
     sep.textContent = "·";
-    container.appendChild(sep);
+    nav.appendChild(sep);
 
     const openScanner = document.createElement("a");
     openScanner.href = "scanner.html";
     openScanner.className = "nav-btn-open";
     openScanner.setAttribute("role", "button");
     openScanner.textContent = "Open scanner";
-    container.appendChild(openScanner);
+    nav.appendChild(openScanner);
   }
 
   // Sign out
@@ -105,7 +109,7 @@ export function buildNavBar(container, { currentPage, includeScannerButton = tru
   sep.className = "nav-separator";
   sep.setAttribute("aria-hidden", "true");
   sep.textContent = "·";
-  container.appendChild(sep);
+  nav.appendChild(sep);
 
   const signoutBtn = document.createElement("button");
   signoutBtn.type = "button";
@@ -115,7 +119,19 @@ export function buildNavBar(container, { currentPage, includeScannerButton = tru
   if (typeof onSignOut === "function") {
     signoutBtn.addEventListener("click", onSignOut);
   }
-  container.appendChild(signoutBtn);
+  nav.appendChild(signoutBtn);
+
+  top.appendChild(nav);
+  inner.appendChild(top);
+
+  if (existingSubtitle) {
+    const subtitle = document.createElement("p");
+    subtitle.className = "subtitle";
+    subtitle.textContent = existingSubtitle;
+    inner.appendChild(subtitle);
+  }
+
+  headerContainer.appendChild(inner);
 
   // Ensure site config text and favicons are synced
   applySiteConfig();
@@ -126,13 +142,13 @@ export function buildNavBar(container, { currentPage, includeScannerButton = tru
  * Call this after the auth guard resolves.
  * @param {string} currentPage - current page href, e.g. "dashboard.html"
  * @param {Object} [options]
- * @param {boolean} [options.includeScannerButton] - show mint "Open scanner" button (default: true except on scanner.html)
+ * @param {boolean} [options.includeScannerButton] - show yellow "Open scanner" button (default: true except on scanner.html)
  */
 export function initStaffNav(currentPage, options = {}) {
-  const navContainer = document.querySelector(".nav-bar");
-  if (!navContainer) return;
+  const headerContainer = document.querySelector(".site-header");
+  if (!headerContainer) return;
 
-  buildNavBar(navContainer, {
+  buildStaffHeader(headerContainer, {
     currentPage,
     includeScannerButton: options.includeScannerButton ?? (currentPage !== "scanner.html"),
     onSignOut: signOutAndRedirect

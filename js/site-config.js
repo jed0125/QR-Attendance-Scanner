@@ -5,7 +5,9 @@
  */
 
 export const SCHOOL_NAME = "General Santos City National High School";
+export const SCHOOL_TAGLINE = "Daily attendance · Calumpang";
 export const SCHOOL_ADDRESS = "[SCHOOL ADDRESS]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
+export const SCHOOL_PHONE = "[SCHOOL PHONE]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const SENDER_EMAIL = "your-school-gmail@gmail.com";
 export const DPO_NAME = "[DPO NAME]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const DPO_EMAIL = "[dpo@school.domain]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
@@ -48,10 +50,31 @@ export const PRIVACY_NOTICE = [
 ];
 
 /**
+ * Logo configuration
+ */
+export const LOGO_URL = "img/school-logo.png"; // TODO-SCHOOL-CONFIRM: school must provide logo file
+export const QR_CENTER_LOGO = true; // Set to false to restore plain QR without center logo
+
+/**
+ * Grade options for the registration grade select dropdown.
+ * Each string must be 40 characters or fewer.
+ * The section is entered separately via a text input.
+ * TODO-SCHOOL-CONFIRM: School must confirm actual grade names.
+ */
+export const GRADE_SECTIONS = [
+  "Grade 7",
+  "Grade 8",
+  "Grade 9",
+  "Grade 10",
+  "Grade 11",
+  "Grade 12"
+];
+
+/**
  * Logo mark as inline SVG string (mint on dark, currentColor).
  * Used in site header and as favicon data URI.
  */
-export const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="17" y="3" width="8" height="8" rx="1"/><rect x="3" y="17" width="8" height="8" rx="1"/><path d="M17 17h3v3h-3zM22 22h3M22 17v2"/>`;
+export const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="17" y="3" width="8" height="8" rx="1"/><rect x="3" y="17" width="8" height="8" rx="1"/><path d="M17 17h3v3h-3zM22 22h3M22 17v2"/></svg>`;
 
 /**
  * Mint-accented logo SVG as data URI for favicon.
@@ -61,7 +84,7 @@ export const LOGO_FAVICON = "data:image/svg+xml," + encodeURIComponent(
 );
 
 /**
- * Apply site config: school name, favicon, and sender email cues.
+ * Apply site config: school name, tagline, favicon, and sender email cues.
  */
 export function applySiteConfig() {
   // Update all school-name elements safely with textContent
@@ -69,19 +92,84 @@ export function applySiteConfig() {
     el.textContent = SCHOOL_NAME;
   });
 
+  document.querySelectorAll(".school-tagline").forEach((el) => {
+    el.textContent = SCHOOL_TAGLINE;
+  });
+
   document.querySelectorAll(".sender-email").forEach((el) => {
     el.textContent = SENDER_EMAIL;
   });
 
-  // Set or update favicon to inline-SVG data URI
+  // Use the school logo as the favicon.
   let favicon = document.querySelector('link[rel="icon"]');
   if (!favicon) {
     favicon = document.createElement("link");
     favicon.rel = "icon";
-    favicon.type = "image/svg+xml";
     document.head.appendChild(favicon);
   }
-  favicon.href = LOGO_FAVICON;
+  favicon.type = "image/png";
+  favicon.href = LOGO_URL;
+}
+
+/**
+ * Mask an email for display (e.g., m•••@gmail.com)
+ * @param {string} email
+ * @returns {string}
+ */
+export function maskEmail(email) {
+  if (!email) return "";
+  const [local, domain] = email.split("@");
+  if (!domain) return email;
+  const maskedLocal = local.charAt(0) + "•••";
+  return maskedLocal + "@" + domain;
+}
+
+/**
+ * Mask a Philippine mobile number for display (e.g., 0917 ••• 0142)
+ * Expects format 639XXXXXXXXX or 09XXXXXXXXX
+ * @param {string} phone
+ * @returns {string}
+ */
+export function maskPhone(phone) {
+  if (!phone) return "";
+  let normalized = phone.trim().replace(/[\s()-]/g, "");
+  // Convert 639... to 09...
+  if (normalized.startsWith("639")) {
+    normalized = "0" + normalized.slice(1);
+  }
+  if (!/^09\d{9}$/.test(normalized)) return phone;
+  return `${normalized.slice(0, 4)} ••• ${normalized.slice(-4)}`;
+}
+
+/**
+ * Format a Philippine mobile number to 639XXXXXXXXX for storage.
+ * Accepts 9XXXXXXXXX (the 10 digits after the fixed +63 prefix),
+ * 09XXXXXXXXX, +639XXXXXXXXX, or 639XXXXXXXXX.
+ * @param {string} phone
+ * @returns {{value: string, error: string}}
+ */
+export function normalizePhoneForStorage(phone) {
+  const compact = phone.trim().replace(/[\s()-]/g, "");
+  if (compact === "") {
+    return { value: "", error: "Guardian mobile number is required." };
+  }
+  // Registration UI shows a fixed "+63" box, so the input is 10 digits.
+  if (/^9\d{9}$/.test(compact)) {
+    return { value: `63${compact}`, error: "" };
+  }
+  if (/^09\d{9}$/.test(compact)) {
+    return { value: `63${compact.slice(1)}`, error: "" };
+  }
+  if (/^\+639\d{9}$/.test(compact)) {
+    return { value: compact.slice(1), error: "" };
+  }
+  if (/^639\d{9}$/.test(compact)) {
+    return { value: compact, error: "" };
+  }
+  return {
+    value: "",
+    error: "Enter a valid Philippine mobile number, such as 09000000000 or +639000000000."
+  };
 }
 
 // Auto-run when DOM is ready

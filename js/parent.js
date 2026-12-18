@@ -13,7 +13,7 @@ import {
   getStatusDisplay,
   logDayFromMillis
 } from "./school-calendar.js";
-import "./site-config.js";
+import { maskEmail } from "./site-config.js";
 
 const auth = getAuth(app);
 const db = getFirestore(app);
@@ -65,7 +65,8 @@ onAuthStateChanged(auth, async (user) => {
   }
 
   currentEmail = user.email.toLowerCase();
-  parentEmailEl.textContent = currentEmail;
+  const maskedEmail = maskEmail(currentEmail);
+  parentEmailEl.textContent = maskedEmail.includes("\u2022") ? maskedEmail : "\u2014";
   document.body.style.visibility = "";
   mainContent.hidden = false;
   pageFooter.hidden = false;
@@ -301,25 +302,17 @@ function renderTodayStatus(student, attendanceDocs, status) {
   todayEmpty.hidden = true;
 
   const card = document.createElement("article");
-  card.className = "card";
-  card.style.padding = "24px";
+  card.className = "card parent-today-card";
 
   const headerRow = document.createElement("div");
-  headerRow.style.display = "flex";
-  headerRow.style.justifyContent = "space-between";
-  headerRow.style.alignItems = "baseline";
-  headerRow.style.flexWrap = "wrap";
-  headerRow.style.gap = "8px";
-  headerRow.style.marginBottom = "14px";
+  headerRow.className = "parent-today-header";
 
   const nameEl = document.createElement("h3");
-  nameEl.style.fontSize = "1.25rem";
+  nameEl.className = "parent-today-name";
   nameEl.textContent = student.studentName;
   if (student.gradeSection) {
     const gradeEl = document.createElement("span");
-    gradeEl.style.fontSize = "0.875rem";
-    gradeEl.style.fontWeight = "400";
-    gradeEl.style.color = "var(--ds-text-soft)";
+    gradeEl.className = "parent-today-grade";
     gradeEl.textContent = ` — ${student.gradeSection}`;
     nameEl.appendChild(gradeEl);
   }
@@ -336,9 +329,8 @@ function renderTodayStatus(student, attendanceDocs, status) {
   // Show only a "Withdrawn" label for withdrawn children (no Absent chip).
   if (student.status === "withdrawn") {
     const withdrawnChip = document.createElement("span");
-    withdrawnChip.className = "chip chip--withdrawn";
+    withdrawnChip.className = "chip chip--withdrawn parent-withdrawn-chip";
     withdrawnChip.textContent = "Withdrawn";
-    withdrawnChip.style.marginLeft = "8px";
     headerRow.appendChild(withdrawnChip);
   }
 
@@ -347,27 +339,23 @@ function renderTodayStatus(student, attendanceDocs, status) {
   // Time details
   if (attendanceDocs.length > 0) {
     const detailsEl = document.createElement("div");
-    detailsEl.style.display = "grid";
-    detailsEl.style.gap = "8px";
-    detailsEl.style.paddingTop = "14px";
-    detailsEl.style.borderTop = "1px solid var(--ds-border)";
+    detailsEl.className = "parent-today-details";
 
     attendanceDocs.forEach(att => {
       const item = document.createElement("div");
-      item.style.fontSize = "0.9375rem";
-      item.style.fontWeight = "600";
-      const typeLabel = att.type === "time_in" ? "Arrived" : "Left";
+      const isTimeIn = att.type === "time_in";
+      item.className = isTimeIn
+        ? "parent-today-detail parent-today-detail--in"
+        : "parent-today-detail parent-today-detail--out";
+      const typeLabel = isTimeIn ? "Arrived" : "Left";
       const timeStr = formatManilaTime(att.createdAt?.toMillis ? att.createdAt.toMillis() : (att.createdAt?.seconds ? att.createdAt.seconds * 1000 : 0));
       item.textContent = `${typeLabel} at ${timeStr}`;
-      item.style.color = att.type === "time_in" ? "var(--ds-primary)" : "#8A4A0B";
       detailsEl.appendChild(item);
     });
 
     if (status.missingTimeOut) {
       const note = document.createElement("div");
-      note.style.fontSize = "0.875rem";
-      note.style.color = "#8A4A0B";
-      note.style.fontWeight = "600";
+      note.className = "parent-today-timeout-note";
       note.textContent = "⚠️ No time-out recorded";
       detailsEl.appendChild(note);
     }
@@ -375,10 +363,7 @@ function renderTodayStatus(student, attendanceDocs, status) {
     card.appendChild(detailsEl);
   } else {
     const noScans = document.createElement("p");
-    noScans.style.fontSize = "0.9375rem";
-    noScans.style.color = "var(--ds-text-muted)";
-    noScans.style.paddingTop = "10px";
-    noScans.style.borderTop = "1px solid var(--ds-border)";
+    noScans.className = "parent-today-empty";
     noScans.textContent = "No check-in or check-out scans recorded for today yet.";
     card.appendChild(noScans);
   }
@@ -618,8 +603,8 @@ function renderSummary(student, days) {
   const lateDays = days.filter(d => d.status === "late");
   if (lateDays.length === 0) {
     const li = document.createElement("li");
+    li.className = "parent-date-empty";
     li.textContent = "No late days this month.";
-    li.style.color = "var(--ds-text-muted)";
     lateDatesList.appendChild(li);
   } else {
     lateDays.forEach(d => {
@@ -634,8 +619,8 @@ function renderSummary(student, days) {
   const absentDays = days.filter(d => d.status === "absent");
   if (absentDays.length === 0) {
     const li = document.createElement("li");
+    li.className = "parent-date-empty";
     li.textContent = "No absent days this month.";
-    li.style.color = "var(--ds-text-muted)";
     absentDatesList.appendChild(li);
   } else {
     absentDays.forEach(d => {

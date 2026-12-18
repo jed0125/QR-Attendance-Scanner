@@ -2,10 +2,9 @@ import { getFirestore, doc, getDoc, getDocs, setDoc, serverTimestamp, collection
 import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import { app } from "./firebase-config.js";
 import { initAuthGuard, getCurrentStaff, hidePageContent, showPageContent, signOutAndRedirect } from "./auth-guard.js";
-import { initStaffNav } from "./nav.js";
 import { requestEmail } from "./email.js";
 import { attendanceMap, notificationsMap, initEmailSweeper, stopEmailSweeper, subscribeToMaps } from "./email-sweeper.js";
-import "./site-config.js";
+import { maskEmail } from "./site-config.js";
 
 const db = getFirestore(app);
 const auth = getAuth(app);
@@ -18,12 +17,22 @@ const scanMessage = document.querySelector("#scan-message");
 const resultCard = document.querySelector("#result-card");
 const resultChip = document.querySelector("#result-chip");
 const resultText = document.querySelector("#result-text");
-const resultTime = document.querySelector("#result-time");
+const resultAction = document.querySelector("#result-action");
+const resultAvatar = document.querySelector("#result-avatar");
+const resultIcon = document.querySelector("#result-icon");
 const resultLabel = document.querySelector("#result-label");
 const emailStatus = document.querySelector("#email-status");
+const emailRetryButton = document.querySelector("#email-retry-button");
 const timeInButton = document.querySelector("#time-in-button");
 const timeOutButton = document.querySelector("#time-out-button");
+const scanModePill = document.querySelector("#scan-mode-pill");
+const scanModePillText = document.querySelector("#scan-mode-pill-text");
 const cameraSwitchButton = document.querySelector("#camera-switch-button");
+const scannerLogo = document.querySelector("#scanner-logo");
+const scannerLogoFallback = document.querySelector("#scanner-logo-fallback");
+const tileInSchool = document.querySelector("#tile-in-school");
+const tileLeft = document.querySelector("#tile-left");
+const tileScans = document.querySelector("#tile-scans");
 const logsBody = document.querySelector("#logs-body");
 const logsEmptyState = document.querySelector("#logs-empty-state");
 const logsTable = document.querySelector("#logs-table");
@@ -33,6 +42,14 @@ const studentIdForm = document.querySelector("#student-id-form");
 const studentIdInput = document.querySelector("#student-id-input");
 const qrImageInput = document.querySelector("#qr-image-input");
 const scannerOptionsMessage = document.querySelector("#scanner-options-message");
+const cameraFrame = document.querySelector(".camera-frame");
+
+if (scannerLogo && scannerLogoFallback) {
+  scannerLogo.addEventListener("error", () => {
+    scannerLogo.hidden = true;
+    scannerLogoFallback.hidden = false;
+  }, { once: true });
+}
 
 // State
 let currentMode = "time_in";
@@ -47,6 +64,7 @@ let lastAttendanceId = null;
 let emailStatusUnsubscribe = null;
 let currentStaffUid = null;
 let lastGuardianName = "";
+let lastGuardianEmail = "";
 let wakeLock = null;
 let cameraShouldResume = false;
 let signedOut = false;
@@ -150,6 +168,12 @@ function setMode(mode) {
   const isTimeIn = mode === "time_in";
   timeInButton.setAttribute("aria-pressed", String(isTimeIn));
   timeOutButton.setAttribute("aria-pressed", String(!isTimeIn));
+  if (scanModePill) {
+    scanModePill.dataset.mode = mode;
+  }
+  if (scanModePillText) {
+    scanModePillText.textContent = isTimeIn ? "Scanning arrivals" : "Scanning departures";
+  }
   clearScanMessage();
   hideResultCard();
 }
@@ -161,6 +185,28 @@ cameraSwitchButton.addEventListener("click", async () => {
   const currentIndex = cameras.findIndex((c) => c.id === currentCameraId);
   const nextIndex = (currentIndex + 1) % cameras.length;
   await switchCamera(cameras[nextIndex].id);
+});
+
+emailRetryButton.addEventListener("click", async () => {
+  if (!lastAttendanceId) return;
+  emailRetryButton.disabled = true;
+  emailRetryButton.textContent = "Resending…";
+  showEmailStatus("Sending email…", "soft");
+  try {
+    const result = await requestEmail(lastAttendanceId);
+    if (result && result.ok) {
+      showEmailStatus("Email sent", "green");
+    } else if (result && result.queued) {
+      showEmailStatus("Email queued, will retry automatically", "amber", { showRetry: true });
+    } else {
+      showEmailStatus("Email failed. Try again in a moment.", "amber", { showRetry: true });
+    }
+  } catch {
+    showEmailStatus("Email failed. Try again in a moment.", "amber", { showRetry: true });
+  } finally {
+    emailRetryButton.disabled = false;
+    emailRetryButton.textContent = "Resend email";
+  }
 });
 
 studentIdForm.addEventListener("submit", async (event) => {
@@ -211,6 +257,15 @@ document.addEventListener("pointerdown", () => { ensureAudioContext(); }, { once
 
 qrImageInput.addEventListener("change", scanQrImage);
 
+async function waitForHtml5Qrcode(timeoutMs) {
+  if (typeof window.Html5Qrcode !== "undefined") return;
+  const start = Date.now();
+  while (typeof window.Html5Qrcode === "undefined") {
+    if (Date.now() - start > timeoutMs) throw new Error("Html5Qrcode library not loaded");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 async function initializeScanner() {
   const isSecure = window.isSecureContext ||
     window.location.protocol === "https:" ||
@@ -223,13 +278,16 @@ async function initializeScanner() {
     return;
   }
 
-  const Html5Qrcode = window.Html5Qrcode;
-  if (typeof Html5Qrcode === "undefined") {
+  try {
+    await waitForHtml5Qrcode(5000);
+  } catch {
     console.error("Scanner library failed to load: window.Html5Qrcode is undefined.");
     showScanMessage("Scanner library failed to load. Check your connection or browser blocking settings.", true);
     cameraSwitchButton.hidden = true;
     return;
   }
+
+  const Html5Qrcode = window.Html5Qrcode;
 
   try {
     html5QrCode = new Html5Qrcode("camera-view");
@@ -267,19 +325,18 @@ function getRearCameraId() {
 async function startScanning(cameraId) {
   if (!html5QrCode || signedOut) return;
 
-  const qrboxCalc = (viewfinderWidth, viewfinderHeight) => {
-    const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
-    const edge = Math.max(160, Math.floor(minEdge * 0.7));
-    return { width: edge, height: edge };
-  };
-
   try {
+    // Scan the full camera frame at the camera's native aspect ratio.
+    // - No `aspectRatio` constraint: forcing 1:1 made the stream square while
+    //   the CSS frame is wide, so the preview and the decoded frame disagreed.
+    // - No `qrbox`: html5-qrcode crops the decoded frame to the qrbox using the
+    //   element size at start-up; if the layout shifts (mobile address bar,
+    //   short-screen rules) the crop no longer matches what is on screen.
+    //   Scanning the whole frame keeps detection aligned with the preview.
     await html5QrCode.start(
       cameraId,
       {
         fps: 10,
-        qrbox: qrboxCalc,
-        aspectRatio: 1.0,
         disableFlip: false
       },
       onScanSuccess,
@@ -453,6 +510,7 @@ async function handleScanResult(studentId) {
     }
 
     lastGuardianName = studentData.guardianName || "";
+    lastGuardianEmail = studentData.guardianEmail || "";
 
     // Compute logDay in browser (Asia/Manila)
     const logDay = Math.floor((Date.now() + 28800000) / 86400000);
@@ -537,20 +595,20 @@ async function handleScanResult(studentId) {
     const newData = newSnap.data();
     const timeStr = formatTimeFromTimestamp(newData.createdAt);
     const typeLabel = type === "time_in" ? "Time In" : "Time Out";
-    showResultCard(studentData.studentName, typeLabel, timeStr, lastGuardianName);
+    showResultCard(studentData.studentName, typeLabel, timeStr, lastGuardianName, lastGuardianEmail);
     playFeedback("success");
 
     // Start email notification flow (only after setDoc resolved)
     lastAttendanceId = attendanceId;
-    startEmailStatusListener(attendanceId, lastGuardianName);
+    startEmailStatusListener(attendanceId, lastGuardianName, lastGuardianEmail);
     requestEmail(attendanceId).then((res) => {
       if (res && res.queued) {
-        showEmailStatus("Email queued, will retry automatically", "amber");
+        showEmailStatus("Email queued, will retry automatically", "amber", { showRetry: true });
       } else if (res && res.persisted === false) {
-        showEmailStatus("Email could not be queued. Use Retry in Today's logs.", "amber");
+        showEmailStatus("Email could not be queued. Use Retry below.", "amber", { showRetry: true });
       }
     }).catch(() => {
-      showEmailStatus("Email could not be queued. Use Retry in Today's logs.", "amber");
+      showEmailStatus("Email could not be queued. Use Retry below.", "amber", { showRetry: true });
     });
 
   } catch (error) {
@@ -587,35 +645,90 @@ function clearScanMessage() {
   scanMessage.style.color = "";
 }
 
-function showResultCard(studentName, typeLabel, timeStr, guardianName) {
-  resultCard.className = "scanner-result-card";
+function initialsFromName(name) {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function firstNameFromName(name) {
+  return String(name || "").trim().split(/\s+/).filter(Boolean)[0] || "";
+}
+
+const SCAN_FX_CLASSES = ["is-scan-success", "is-scan-warn", "is-scan-reject"];
+let scanFxTimer = null;
+
+/**
+ * Play the camera-frame feedback animation for one cycle.
+ * kind: "success" (green flash + pulse), "warn" (amber flash)
+ * or "reject" (red flash + shake). Purely visual.
+ */
+function triggerScanFx(kind) {
+  if (!cameraFrame || !cameraFrame.classList) return;
+  const cls = kind === "success" ? "is-scan-success" : kind === "warn" ? "is-scan-warn" : "is-scan-reject";
+
+  for (const name of SCAN_FX_CLASSES) cameraFrame.classList.remove(name);
+  // Restart the CSS animation even when two scans resolve back-to-back.
+  void cameraFrame.offsetWidth;
+  cameraFrame.classList.add(cls);
+
+  if (scanFxTimer) clearTimeout(scanFxTimer);
+  scanFxTimer = setTimeout(() => {
+    cameraFrame.classList.remove(cls);
+    scanFxTimer = null;
+  }, 800);
+}
+
+function showResultCard(studentName, typeLabel, timeStr, guardianName, guardianEmail) {
+  triggerScanFx("success");
+  resultCard.className = "scanner-result-card scanner-result-card--success";
   resultLabel.textContent = "LAST SCAN";
   resultChip.textContent = typeLabel.toUpperCase();
-  resultChip.className = typeLabel === "Time In" ? "chip chip--present" : "chip chip--late";
-  resultText.textContent = studentName;
-  resultTime.textContent = timeStr;
+  resultChip.className = typeLabel === "Time In" ? "chip chip--amber" : "chip chip--green";
+  resultAvatar.hidden = false;
+  resultAvatar.textContent = initialsFromName(studentName);
+  resultIcon.hidden = true;
+  resultAction.hidden = false;
+  resultAction.textContent = typeLabel === "Time In" ? `Arrived ${timeStr}` : `Left ${timeStr}`;
+  resultText.textContent = studentName || "Student";
   resultCard.hidden = false;
+  emailStatus.textContent = "";
   emailStatus.hidden = false;
-  emailStatus.textContent = "Sending email…";
-  emailStatus.style.color = "var(--ds-text-soft)";
+  emailRetryButton.hidden = true;
+  showEmailStatus("Sending email…", "soft");
+  lastGuardianName = guardianName || "";
+  lastGuardianEmail = guardianEmail || "";
 }
 
 function showRejectionCard(message, variant) {
-  resultCard.className = "scanner-result-card " + (variant === "amber" ? "result-card--rejection-amber" : "result-card--rejection-red");
+  triggerScanFx(variant === "amber" ? "warn" : "reject");
+  resultCard.className = "scanner-result-card scanner-result-card--rejection " +
+    (variant === "amber" ? "result-card--rejection-amber" : "result-card--rejection-red");
   resultLabel.textContent = "SCAN REJECTED";
   resultChip.textContent = variant === "amber" ? "WARNING" : "ERROR";
-  resultChip.className = variant === "amber" ? "chip chip--late" : "chip chip--absent";
+  resultChip.className = variant === "amber" ? "chip chip--amber" : "chip chip--red";
+  resultAvatar.hidden = true;
+  resultIcon.hidden = false;
+  resultIcon.className = "result-card__reject-icon " +
+    (variant === "amber" ? "result-card__reject-icon--amber" : "result-card__reject-icon--red");
+  resultIcon.textContent = variant === "amber" ? "!" : "×";
+  resultAction.hidden = true;
+  resultAction.textContent = "";
   resultText.textContent = message;
-  resultTime.textContent = "";
   resultCard.hidden = false;
   emailStatus.hidden = true;
   emailStatus.textContent = "";
+  emailStatus.className = "result-card__status-line";
+  emailRetryButton.hidden = true;
 }
 
 function hideResultCard() {
   resultCard.hidden = true;
   emailStatus.hidden = true;
   emailStatus.textContent = "";
+  emailStatus.className = "result-card__status-line";
+  emailRetryButton.hidden = true;
 }
 
 /**
@@ -623,15 +736,23 @@ function hideResultCard() {
  * saved. Orange, labelled NOT CONFIRMED, no success feedback and no email.
  */
 function showNotConfirmedCard(message) {
-  resultCard.className = "scanner-result-card result-card--rejection-amber";
+  triggerScanFx("warn");
+  resultCard.className = "scanner-result-card scanner-result-card--rejection result-card--rejection-amber";
   resultLabel.textContent = "NOT CONFIRMED";
   resultChip.textContent = "NOT CONFIRMED";
-  resultChip.className = "chip chip--late";
+  resultChip.className = "chip chip--amber";
+  resultAvatar.hidden = true;
+  resultIcon.hidden = false;
+  resultIcon.className = "result-card__reject-icon result-card__reject-icon--amber";
+  resultIcon.textContent = "!";
+  resultAction.hidden = true;
+  resultAction.textContent = "";
   resultText.textContent = message;
-  resultTime.textContent = "";
   resultCard.hidden = false;
   emailStatus.hidden = true;
   emailStatus.textContent = "";
+  emailStatus.className = "result-card__status-line";
+  emailRetryButton.hidden = true;
 }
 
 /**
@@ -711,7 +832,7 @@ function playFeedback(type) {
 /**
  * Watch the shared notifications Map for the current attendance ID.
  */
-function startEmailStatusListener(attendanceId, guardianName) {
+function startEmailStatusListener(attendanceId, guardianName, guardianEmail) {
   if (emailStatusUnsubscribe) {
     emailStatusUnsubscribe();
     emailStatusUnsubscribe = null;
@@ -737,7 +858,7 @@ function startEmailStatusListener(attendanceId, guardianName) {
     const data = notificationsMap.get(attendanceId);
     if (!data) {
       if (Date.now() - startTime > timeoutMs) {
-        showEmailStatus("Email status unknown", "amber");
+        showEmailStatus("Email status unknown", "amber", { showRetry: true });
         settled = true;
         cleanup();
       }
@@ -749,8 +870,11 @@ function startEmailStatusListener(attendanceId, guardianName) {
     if (status === "sending") {
       showEmailStatus("Sending email…", "soft");
     } else if (status === "sent") {
-      const gText = guardianName ? `Email sent to ${guardianName}` : "Email sent";
-      showEmailStatus(`✓ ${gText}`, "green");
+      const firstName = firstNameFromName(guardianName);
+      const masked = typeof maskEmail === "function" ? maskEmail(guardianEmail) : "";
+      let message = firstName ? `Email sent to ${firstName}` : "Email sent";
+      if (masked) message += ` · ${masked}`;
+      showEmailStatus(`✓ ${message}`, "green");
       settled = true;
       cleanup();
     } else if (status === "skipped") {
@@ -758,7 +882,7 @@ function startEmailStatusListener(attendanceId, guardianName) {
       settled = true;
       cleanup();
     } else if (status === "failed") {
-      showEmailStatus("Email failed", "amber");
+      showEmailStatus("Email failed. Use Resend email below.", "amber", { showRetry: true });
       settled = true;
       cleanup();
     }
@@ -766,7 +890,7 @@ function startEmailStatusListener(attendanceId, guardianName) {
 
   unsubscribe = subscribeToMaps(checkStatus, () => {
     if (!settled) {
-      showEmailStatus("Email status unavailable", "amber");
+      showEmailStatus("Email status unavailable", "amber", { showRetry: true });
       settled = true;
       cleanup();
     }
@@ -776,27 +900,41 @@ function startEmailStatusListener(attendanceId, guardianName) {
 
   setTimeout(() => {
     if (!settled) {
-      showEmailStatus("Email status timeout", "amber");
+      showEmailStatus("Email status timeout", "amber", { showRetry: true });
       settled = true;
       cleanup();
     }
   }, timeoutMs);
 }
 
-function showEmailStatus(message, variant) {
+function showEmailStatus(message, variant, options = {}) {
   emailStatus.textContent = message;
   emailStatus.hidden = false;
-  if (variant === "green") {
-    emailStatus.style.color = "var(--ds-primary)";
-  } else if (variant === "amber") {
-    emailStatus.style.color = "#8A4A0B";
-  } else {
-    emailStatus.style.color = "var(--ds-text-soft)";
+  emailStatus.className = "result-card__status-line email-status-line email-status-line--" + variant;
+  emailRetryButton.hidden = !options.showRetry;
+}
+
+function updateScannerTiles() {
+  const timeInStudents = new Set();
+  const timeOutStudents = new Set();
+
+  for (const data of attendanceMap.values()) {
+    if (data.type === "time_in") {
+      timeInStudents.add(data.studentId);
+    } else if (data.type === "time_out") {
+      timeOutStudents.add(data.studentId);
+    }
   }
+
+  const inSchool = [...timeInStudents].filter((studentId) => !timeOutStudents.has(studentId)).length;
+  tileInSchool.textContent = String(inSchool);
+  tileLeft.textContent = String(timeOutStudents.size);
+  tileScans.textContent = String(attendanceMap.size);
 }
 
 function startLogsListener() {
   logsUnsubscribe = subscribeToMaps(() => {
+    updateScannerTiles();
     logsBody.replaceChildren();
     const logs = [...attendanceMap].map(([id, data]) => ({ id, ...data }));
 
@@ -837,23 +975,23 @@ function createLogRowWithEmailStatus(log) {
   nameCell.textContent = log.studentName || "—";
   row.appendChild(nameCell);
 
-  // Time & Type on right: "7:41 AM - In"
-  const timeCell = document.createElement("td");
-  timeCell.className = "earlier-time";
-  const typeShort = log.type === "time_in" ? "In" : "Out";
-  timeCell.textContent = `${formatTimeFromTimestamp(log.createdAt)} - ${typeShort}`;
-  row.appendChild(timeCell);
+  // Time and email action on the right: "7:41 AM · In" + Retry when failed.
+  const metaCell = document.createElement("td");
+  metaCell.className = "earlier-meta-cell";
 
-  // Email action / status
-  const actionCell = document.createElement("td");
-  actionCell.className = "earlier-action";
+  const meta = document.createElement("div");
+  meta.className = "earlier-meta";
+
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "earlier-time";
+  const typeShort = log.type === "time_in" ? "In" : "Out";
+  timeSpan.textContent = `${formatTimeFromTimestamp(log.createdAt)} · ${typeShort}`;
+  meta.appendChild(timeSpan);
 
   const retryButton = document.createElement("button");
   retryButton.type = "button";
-  retryButton.className = "btn btn-outline btn-sm";
+  retryButton.className = "btn btn-outline btn-sm earlier-retry";
   retryButton.textContent = "Retry";
-  retryButton.style.color = "var(--ds-amber)";
-  retryButton.style.borderColor = "var(--ds-amber)";
   retryButton.hidden = true;
   retryButton.addEventListener("click", () => {
     retryButton.disabled = true;
@@ -863,8 +1001,9 @@ function createLogRowWithEmailStatus(log) {
       retryButton.textContent = "Retry";
     });
   });
-  actionCell.appendChild(retryButton);
-  row.appendChild(actionCell);
+  meta.appendChild(retryButton);
+  metaCell.appendChild(meta);
+  row.appendChild(metaCell);
 
   const updateRetryButton = () => {
     const data = notificationsMap.get(log.id);
