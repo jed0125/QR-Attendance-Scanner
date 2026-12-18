@@ -24,7 +24,7 @@ export const PRIVACY_VERSION = "2026-12-v2"; // YYYY-MM-vX
 // Get it from Firebase Console: Project settings -> Cloud Messaging ->
 // Web configuration -> Web Push certificates. The value below is a placeholder;
 // push stays disabled with a clear message until a real key is pasted here.
-export const FCM_VAPID_KEY = "<BOkpJ3LbrORx-cvQ7F6ZdTTGrO8Du137P9FUW5wNn-2Rbc9f8lv6LF0Ppekm0F9bh1ryDeJfNl1yIuysmvd-9uQ>";
+export const FCM_VAPID_KEY = "BOkpJ3LbrORx-cvQ7F6ZdTTGrO8Du137P9FUW5wNn-2Rbc9f8lv6LF0Ppekm0F9bh1ryDeJfNl1yIuysmvd-9uQ";
 
 /**
  * True when FCM_VAPID_KEY contains a real key rather than an empty or
