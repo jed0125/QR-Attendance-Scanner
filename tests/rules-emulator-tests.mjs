@@ -1,0 +1,641 @@
+// tests/rules-emulator-tests.mjs
+// Real Firestore emulator tests for Task A rules:
+//  - parent A cannot read parent B's notifications/students/attendance/parents doc
+//  - parent A can read their own students/attendance/notifications/parents doc
+//  - duplicate deterministic notification ID create is rejected
+//  - parent prefs must be all booleans
+//  - notification update status/channels transitions stay driven by legacy fields
+//
+// Run through the Firebase emulator:
+//   npx firebase emulators:exec --only firestore --project demo-qr-attendance-task-a "node tests/rules-emulator-tests.mjs"
+// (or: npm run test:rules-emulator)
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  initializeTestEnvironment,
+  assertSucceeds,
+  assertFails
+} from "@firebase/rules-unit-testing";
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  getDocs,
+  serverTimestamp
+} from "firebase/firestore";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const root = join(__dirname, "..");
+const PROJECT_ID = "demo-qr-attendance-task-a";
+
+let pass = 0;
+let fail = 0;
+function check(cond, label, detail = "") {
+  if (cond) {
+    pass++;
+    console.log(`PASS: ${label}`);
+  } else {
+    fail++;
+    console.error(`FAIL: ${label}${detail ? " - " + detail : ""}`);
+  }
+}
+
+async function expectSucceeds(promise, label) {
+  try {
+    await assertSucceeds(promise);
+    check(true, label);
+  } catch (error) {
+    check(false, label, error && error.message ? error.message : String(error));
+  }
+}
+
+async function expectFails(promise, label) {
+  try {
+    await assertFails(promise);
+    check(true, label);
+  } catch (error) {
+    check(false, label, error && error.message ? error.message : String(error));
+  }
+}
+
+const ALL_TRUE_PREFS = {
+  email: true,
+  push: true,
+  arrival: true,
+  departure: true,
+  late: true,
+  absent: true,
+  earlyDeparture: true
+};
+
+const LOG_DAY = 20000; // 2024-10-04 (Friday)
+const STUDENT_A = "11111111-1111-4111-8111-111111111111";
+const STUDENT_B = "22222222-2222-4222-8222-222222222222";
+const ATT_A = `${STUDENT_A}_time_in_${LOG_DAY}`;
+const ATT_B = `${STUDENT_B}_time_in_${LOG_DAY}`;
+const NOTIF_A = `${STUDENT_A}_${LOG_DAY}_arrival`;
+const NOTIF_B = `${STUDENT_B}_${LOG_DAY}_arrival`;
+
+const testEnv = await initializeTestEnvironment({
+  projectId: PROJECT_ID,
+  firestore: {
+    rules: readFileSync(join(root, "firestore.rules"), "utf8"),
+    host: "127.0.0.1",
+    port: 8080
+  }
+});
+
+try {
+  // Seed data with rules disabled.
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+
+    await setDoc(doc(db, "staff", "staff-1"), {
+      name: "Teacher One",
+      role: "admin"
+    });
+
+    await setDoc(doc(db, "settings", "school"), {
+      schoolName: "Test National High School",
+      schoolYearStart: "2024-01-01",
+      schoolYearEnd: "2024-12-31",
+      schoolDays: [1, 2, 3, 4, 5],
+      lateAfter: "08:00",
+      absentAfter: "10:00",
+      earlyDepartureBefore: "",
+      holidays: [],
+      holidayNames: {},
+      holidayLog: [],
+      updatedAt: new Date(),
+      updatedBy: "staff-1"
+    });
+
+    await setDoc(doc(db, "students", STUDENT_A), {
+      id: STUDENT_A,
+      studentName: "Student Alpha",
+      guardianName: "Parent Alpha",
+      guardianEmail: "parent-a@example.com",
+      guardianPhone: "639170000001",
+      gradeSection: "Grade 7",
+      lrn: "123456789012",
+      approved: true,
+      approvedBy: "staff-1",
+      approvedAt: new Date(LOG_DAY * 86400000 - 8 * 3600000),
+      consent: true,
+      createdAt: new Date(LOG_DAY * 86400000 - 8 * 3600000)
+    });
+
+    await setDoc(doc(db, "students", STUDENT_B), {
+      id: STUDENT_B,
+      studentName: "Student Beta",
+      guardianName: "Parent Beta",
+      guardianEmail: "parent-b@example.com",
+      guardianPhone: "639170000002",
+      gradeSection: "Grade 7",
+      lrn: "123456789013",
+      approved: true,
+      approvedBy: "staff-1",
+      approvedAt: new Date(LOG_DAY * 86400000 - 8 * 3600000),
+      consent: true,
+      createdAt: new Date(LOG_DAY * 86400000 - 8 * 3600000)
+    });
+
+    await setDoc(doc(db, "attendance", ATT_A), {
+      studentId: STUDENT_A,
+      type: "time_in",
+      logDay: LOG_DAY,
+      studentName: "Student Alpha",
+      guardianEmail: "parent-a@example.com",
+      scannedBy: "staff-1",
+      createdAt: new Date(LOG_DAY * 86400000 - 8 * 3600000 + 7 * 3600000 + 45 * 60000)
+    });
+
+    await setDoc(doc(db, "attendance", ATT_B), {
+      studentId: STUDENT_B,
+      type: "time_in",
+      logDay: LOG_DAY,
+      studentName: "Student Beta",
+      guardianEmail: "parent-b@example.com",
+      scannedBy: "staff-1",
+      createdAt: new Date(LOG_DAY * 86400000 - 8 * 3600000 + 7 * 3600000 + 46 * 60000)
+    });
+
+    await setDoc(doc(db, "notifications", NOTIF_A), {
+      attendanceId: ATT_A,
+      studentId: STUDENT_A,
+      logDay: LOG_DAY,
+      type: "arrival",
+      guardianEmail: "parent-a@example.com",
+      channel: "email",
+      channels: { email: "sent", push: "pending" },
+      status: "sent",
+      attempts: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      sentAt: new Date()
+    });
+
+    await setDoc(doc(db, "notifications", NOTIF_B), {
+      attendanceId: ATT_B,
+      studentId: STUDENT_B,
+      logDay: LOG_DAY,
+      type: "arrival",
+      guardianEmail: "parent-b@example.com",
+      channel: "email",
+      channels: { email: "sent", push: "pending" },
+      status: "sent",
+      attempts: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      sentAt: new Date()
+    });
+
+    await setDoc(doc(db, "parents", "parent-a"), {
+      email: "parent-a@example.com",
+      prefs: ALL_TRUE_PREFS,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+
+    await setDoc(doc(db, "parents", "parent-b"), {
+      email: "parent-b@example.com",
+      prefs: ALL_TRUE_PREFS,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+  });
+
+  const parentA = testEnv.authenticatedContext("parent-a", {
+    email: "parent-a@example.com",
+    email_verified: true
+  }).firestore();
+
+  const parentB = testEnv.authenticatedContext("parent-b", {
+    email: "parent-b@example.com",
+    email_verified: true
+  }).firestore();
+
+  const staff = testEnv.authenticatedContext("staff-1", {
+    email: "staff@example.com",
+    email_verified: true
+  }).firestore();
+
+  const parentC = testEnv.authenticatedContext("parent-c", {
+    email: "parent-c@example.com",
+    email_verified: true
+  }).firestore();
+
+  // --- Parent A can read own records ---
+  await expectSucceeds(getDoc(doc(parentA, "students", STUDENT_A)), "parent A can get own student");
+  await expectSucceeds(getDoc(doc(parentA, "attendance", ATT_A)), "parent A can get own attendance");
+  await expectSucceeds(getDoc(doc(parentA, "notifications", NOTIF_A)), "parent A can get own notification");
+  await expectSucceeds(getDoc(doc(parentA, "parents", "parent-a")), "parent A can get own parents doc");
+  await expectSucceeds(
+    getDocs(query(collection(parentA, "notifications"), where("guardianEmail", "==", "parent-a@example.com"))),
+    "parent A can list own notifications with guardianEmail filter"
+  );
+  await expectSucceeds(
+    getDocs(query(
+      collection(parentA, "students"),
+      where("guardianEmail", "==", "parent-a@example.com"),
+      where("approved", "==", true)
+    )),
+    "parent A can list own approved students with guardianEmail filter"
+  );
+  await expectSucceeds(
+    getDocs(query(collection(parentA, "attendance"), where("guardianEmail", "==", "parent-a@example.com"))),
+    "parent A can list own attendance with guardianEmail filter"
+  );
+
+  // --- Parent A cannot read Parent B's records ---
+  await expectFails(getDoc(doc(parentA, "students", STUDENT_B)), "parent A cannot get parent B student");
+  await expectFails(getDoc(doc(parentA, "attendance", ATT_B)), "parent A cannot get parent B attendance");
+  await expectFails(getDoc(doc(parentA, "notifications", NOTIF_B)), "parent A cannot get parent B notification");
+  await expectFails(getDoc(doc(parentA, "parents", "parent-b")), "parent A cannot get parent B parents doc");
+  await expectFails(
+    getDocs(query(collection(parentA, "notifications"), where("guardianEmail", "==", "parent-b@example.com"))),
+    "parent A cannot list parent B notifications"
+  );
+  await expectFails(
+    getDocs(query(collection(parentA, "students"), where("guardianEmail", "==", "parent-b@example.com"))),
+    "parent A cannot list parent B students"
+  );
+  await expectFails(
+    getDocs(query(collection(parentA, "attendance"), where("guardianEmail", "==", "parent-b@example.com"))),
+    "parent A cannot list parent B attendance"
+  );
+  await expectFails(getDocs(collection(parentA, "notifications")), "parent A cannot list all notifications");
+  await expectFails(getDocs(collection(parentA, "students")), "parent A cannot list all students");
+  await expectFails(getDocs(collection(parentA, "parents")), "parent A cannot list parents collection");
+
+  // Parent B can read own records (symmetry check)
+  await expectSucceeds(getDoc(doc(parentB, "notifications", NOTIF_B)), "parent B can get own notification");
+  await expectFails(getDoc(doc(parentB, "notifications", NOTIF_A)), "parent B cannot get parent A notification");
+
+  // --- Unverified-email parent token is denied everywhere a parent rule applies ---
+  const unverifiedParent = testEnv.authenticatedContext("parent-a-unverified", {
+    email: "parent-a@example.com",
+    email_verified: false
+  }).firestore();
+  await expectFails(
+    getDoc(doc(unverifiedParent, "students", STUDENT_A)),
+    "unverified-email parent cannot get own child student"
+  );
+  await expectFails(
+    getDoc(doc(unverifiedParent, "attendance", ATT_A)),
+    "unverified-email parent cannot get own child attendance"
+  );
+  await expectFails(
+    getDoc(doc(unverifiedParent, "notifications", NOTIF_A)),
+    "unverified-email parent cannot get own child notification"
+  );
+  await expectFails(
+    getDoc(doc(unverifiedParent, "parents", "parent-a-unverified")),
+    "unverified-email parent cannot get own parents doc"
+  );
+  await expectFails(
+    getDocs(query(collection(unverifiedParent, "notifications"), where("guardianEmail", "==", "parent-a@example.com"))),
+    "unverified-email parent cannot list own notifications"
+  );
+
+  // --- Parents are read-only for attendance and notifications ---
+  const parentAttendanceId = `${STUDENT_A}_time_in_${LOG_DAY + 5}`;
+  await expectFails(
+    setDoc(doc(parentA, "attendance", parentAttendanceId), {
+      studentId: STUDENT_A,
+      type: "time_in",
+      logDay: LOG_DAY + 5,
+      studentName: "Student Alpha",
+      guardianEmail: "parent-a@example.com",
+      scannedBy: "parent-a",
+      createdAt: serverTimestamp()
+    }),
+    "parent cannot create attendance"
+  );
+  await expectFails(
+    updateDoc(doc(parentA, "attendance", ATT_A), {
+      studentName: "Forged Name"
+    }),
+    "parent cannot update attendance"
+  );
+  await expectFails(
+    deleteDoc(doc(parentA, "attendance", ATT_A)),
+    "parent cannot delete attendance"
+  );
+
+  const parentNotificationPayload = {
+    attendanceId: ATT_A,
+    studentId: STUDENT_A,
+    logDay: LOG_DAY,
+    type: "late",
+    guardianEmail: "parent-a@example.com",
+    channel: "email",
+    channels: { email: "pending", push: "pending" },
+    status: "sending",
+    attempts: 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  };
+  await expectFails(
+    setDoc(doc(parentA, "notifications", `${STUDENT_A}_${LOG_DAY}_late`), parentNotificationPayload),
+    "parent cannot create notifications"
+  );
+  await expectFails(
+    updateDoc(doc(parentA, "notifications", NOTIF_A), {
+      status: "failed",
+      channels: { email: "failed", push: "pending" },
+      lastError: "forged",
+      updatedAt: serverTimestamp()
+    }),
+    "parent cannot update notifications"
+  );
+  await expectFails(
+    deleteDoc(doc(parentA, "notifications", NOTIF_A)),
+    "parent cannot delete notifications"
+  );
+
+  // --- Notification create: deterministic ID, duplicate rejected ---
+  const freshAttendanceId = `${STUDENT_A}_time_out_${LOG_DAY}`;
+  const freshNotificationId = `${STUDENT_A}_${LOG_DAY}_departure`;
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "attendance", freshAttendanceId), {
+      studentId: STUDENT_A,
+      type: "time_out",
+      logDay: LOG_DAY,
+      studentName: "Student Alpha",
+      guardianEmail: "parent-a@example.com",
+      scannedBy: "staff-1",
+      createdAt: new Date()
+    });
+  });
+
+  const validNewNotification = () => ({
+    attendanceId: freshAttendanceId,
+    studentId: STUDENT_A,
+    logDay: LOG_DAY,
+    type: "departure",
+    guardianEmail: "parent-a@example.com",
+    channel: "email",
+    channels: { email: "pending", push: "pending" },
+    status: "sending",
+    attempts: 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  // Non-deterministic doc ID is rejected
+  await expectFails(
+    setDoc(doc(staff, "notifications", "wrong-id"), validNewNotification()),
+    "notification create with non-deterministic ID is rejected"
+  );
+
+  // Doc ID must be exactly {studentId}_{logDay}_{type}.
+  // Legacy attendance-style ID ({studentId}_{type}_{logDay}) is rejected.
+  await expectFails(
+    setDoc(doc(staff, "notifications", `${STUDENT_A}_departure_${LOG_DAY}`), validNewNotification()),
+    "notification ID with attendance-style ordering is rejected"
+  );
+  // Doc ID whose type segment disagrees with the payload is rejected.
+  await expectFails(
+    setDoc(doc(staff, "notifications", `${STUDENT_A}_${LOG_DAY}_late`), validNewNotification()),
+    "notification ID whose type segment does not match the payload is rejected"
+  );
+  // Legacy doc ID == attendanceId is no longer a valid notification ID for creates.
+  await expectFails(
+    setDoc(doc(staff, "notifications", freshAttendanceId), validNewNotification()),
+    "notification ID equal to the attendance document ID is rejected"
+  );
+
+  // First deterministic create succeeds
+  await expectSucceeds(
+    setDoc(doc(staff, "notifications", freshNotificationId), validNewNotification()),
+    "staff can create notification with deterministic ID and matching attendance"
+  );
+
+  // Duplicate create at the same deterministic ID is rejected
+  await expectFails(
+    setDoc(doc(staff, "notifications", freshNotificationId), validNewNotification()),
+    "duplicate deterministic notification ID create is rejected"
+  );
+
+  // Mismatched event type/attendance family is rejected
+  const mismatchAttendanceId = `${STUDENT_A}_time_in_${LOG_DAY + 1}`;
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, "attendance", mismatchAttendanceId), {
+      studentId: STUDENT_A,
+      type: "time_in",
+      logDay: LOG_DAY + 1,
+      studentName: "Student Alpha",
+      guardianEmail: "parent-a@example.com",
+      scannedBy: "staff-1",
+      createdAt: new Date()
+    });
+  });
+  await expectFails(
+    setDoc(doc(staff, "notifications", `${STUDENT_A}_${LOG_DAY + 1}_departure`), {
+      attendanceId: mismatchAttendanceId,
+      studentId: STUDENT_A,
+      logDay: LOG_DAY + 1,
+      type: "departure",
+      guardianEmail: "parent-a@example.com",
+      channel: "email",
+      channels: { email: "pending", push: "pending" },
+      status: "sending",
+      attempts: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "notification create rejects event type that does not match attendance type"
+  );
+
+  // Absent events are defined in the helper but not emitted from scans in Task A
+  await expectFails(
+    setDoc(doc(staff, "notifications", `${STUDENT_A}_${LOG_DAY + 1}_absent`), {
+      attendanceId: mismatchAttendanceId,
+      studentId: STUDENT_A,
+      logDay: LOG_DAY + 1,
+      type: "absent",
+      guardianEmail: "parent-a@example.com",
+      channel: "email",
+      channels: { email: "pending", push: "pending" },
+      status: "sending",
+      attempts: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "absent notification create is rejected in Task A"
+  );
+
+  // --- Notification updates stay driven by legacy status fields ---
+  // Initial status is sending; terminal sent update must set sentAt and mirror channels.email.
+  await expectSucceeds(
+    updateDoc(doc(staff, "notifications", freshNotificationId), {
+      status: "sent",
+      channels: { email: "sent", push: "pending" },
+      sentAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "staff can mark sending notification sent with sentAt and channel mirror"
+  );
+  await expectFails(
+    updateDoc(doc(staff, "notifications", freshNotificationId), {
+      status: "failed",
+      channels: { email: "failed", push: "pending" },
+      lastError: "late failure",
+      updatedAt: serverTimestamp()
+    }),
+    "terminal sent notification cannot be changed again"
+  );
+  await expectFails(
+    updateDoc(doc(staff, "notifications", freshNotificationId), {
+      status: "sending",
+      attempts: 2,
+      channels: { email: "retrying", push: "pending" },
+      updatedAt: serverTimestamp()
+    }),
+    "channels mirror cannot loosen legacy transition rules"
+  );
+
+  // Linking/changing immutable fields is rejected
+  await expectFails(
+    updateDoc(doc(staff, "notifications", NOTIF_A), {
+      guardianEmail: "parent-b@example.com",
+      updatedAt: serverTimestamp()
+    }),
+    "notification update cannot change guardianEmail"
+  );
+
+  // Creating a new notification needs sending state; cannot create directly as sent
+  await expectFails(
+    setDoc(doc(staff, "notifications", `${STUDENT_B}_${LOG_DAY}_late`), {
+      attendanceId: ATT_B,
+      studentId: STUDENT_B,
+      logDay: LOG_DAY,
+      type: "late",
+      guardianEmail: "parent-b@example.com",
+      channel: "email",
+      channels: { email: "sent", push: "pending" },
+      status: "sent",
+      attempts: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "notification create must start as sending/pending"
+  );
+
+  // --- Parents prefs rules ---
+  // All-boolean prefs create succeeds for own uid
+  await expectSucceeds(
+    setDoc(doc(parentC, "parents", "parent-c"), {
+      email: "parent-c@example.com",
+      prefs: ALL_TRUE_PREFS,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "parent can create own parents doc with all-boolean prefs"
+  );
+
+  // Creating with non-boolean pref fails (fresh uid to avoid overwrite)
+  const parentD = testEnv.authenticatedContext("parent-d", {
+    email: "parent-d@example.com",
+    email_verified: true
+  }).firestore();
+  await expectFails(
+    setDoc(doc(parentD, "parents", "parent-d"), {
+      email: "parent-d@example.com",
+      prefs: { ...ALL_TRUE_PREFS, email: "yes" },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "parent create rejects non-boolean prefs.email"
+  );
+  await expectFails(
+    setDoc(doc(parentD, "parents", "parent-d"), {
+      email: "parent-d@example.com",
+      prefs: { ...ALL_TRUE_PREFS, push: 1 },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "parent create rejects non-boolean prefs.push"
+  );
+  await expectFails(
+    setDoc(doc(parentD, "parents", "parent-d"), {
+      email: "parent-d@example.com",
+      prefs: { email: true, push: true, arrival: true, departure: true, late: true, absent: true },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    }),
+    "parent create rejects prefs missing earlyDeparture"
+  );
+
+  // Updating own prefs with all booleans succeeds
+  await expectSucceeds(
+    updateDoc(doc(parentC, "parents", "parent-c"), {
+      prefs: { ...ALL_TRUE_PREFS, arrival: false },
+      updatedAt: serverTimestamp()
+    }),
+    "parent can update own prefs with all booleans"
+  );
+
+  // Updating own prefs with a non-boolean fails
+  await expectFails(
+    updateDoc(doc(parentC, "parents", "parent-c"), {
+      prefs: { ...ALL_TRUE_PREFS, late: "no" },
+      updatedAt: serverTimestamp()
+    }),
+    "parent update rejects non-boolean prefs.late"
+  );
+
+  // Parent cannot write another parent's doc or its own email field
+  await expectFails(
+    updateDoc(doc(parentC, "parents", "parent-b"), {
+      prefs: ALL_TRUE_PREFS,
+      updatedAt: serverTimestamp()
+    }),
+    "parent cannot update another parent's parents doc"
+  );
+  await expectFails(
+    setDoc(doc(parentA, "parents", "parent-a"), {
+      email: "parent-b@example.com",
+      prefs: ALL_TRUE_PREFS,
+      updatedAt: serverTimestamp()
+    }),
+    "parent cannot create/overwrite another email into own parents doc"
+  );
+  await expectFails(
+    updateDoc(doc(parentC, "parents", "parent-c"), {
+      email: "someone@example.com",
+      updatedAt: serverTimestamp()
+    }),
+    "parent cannot change email on own parents doc"
+  );
+  await expectFails(
+    deleteDoc(doc(parentC, "parents", "parent-c")),
+    "parent cannot delete own parents doc"
+  );
+
+  // Staff can read/list parents docs (needed by Apps Script worker)
+  await expectSucceeds(getDoc(doc(staff, "parents", "parent-a")), "staff can get parent prefs doc");
+  await expectSucceeds(
+    getDocs(query(collection(staff, "parents"), where("email", "==", "parent-a@example.com"))),
+    "staff can query parents by email"
+  );
+  await expectFails(
+    setDoc(doc(parentA, "staff", "staff-1"), { role: "admin" }),
+    "parent cannot create staff doc"
+  );
+} finally {
+  await testEnv.cleanup();
+}
+
+console.log(`\nRules emulator test results: Total: ${pass + fail} | PASS: ${pass} | FAIL: ${fail}`);
+process.exit(fail > 0 ? 1 : 0);
