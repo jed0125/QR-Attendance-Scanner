@@ -5489,3 +5489,17 @@ body.page-scanner {
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
+
+.parent-push-message {
+  min-height: 1.25rem;
+  margin: 0 0 10px;
+}
+
+.parent-install-button {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.parent-install-button[hidden] {
+  display: none;
+}

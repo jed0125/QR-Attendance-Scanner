@@ -19,6 +19,27 @@ export const DPO_EMAIL = "[dpo@school.domain]"; // TODO-SCHOOL-CONFIRM: school o
 export const BREACH_CONTACT = "[BREACH CONTACT]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const RETENTION_NOTE = "[RETENTION NOTE]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm. How long personal data is kept (e.g., "3 years" or "Until student graduates")
 export const PRIVACY_VERSION = "2026-12-v2"; // YYYY-MM-vX
+
+// Firebase Cloud Messaging Web Push certificate public key (VAPID).
+// Get it from Firebase Console: Project settings -> Cloud Messaging ->
+// Web configuration -> Web Push certificates. The value below is a placeholder;
+// push stays disabled with a clear message until a real key is pasted here.
+export const FCM_VAPID_KEY = "<BOkpJ3LbrORx-cvQ7F6ZdTTGrO8Du137P9FUW5wNn-2Rbc9f8lv6LF0Ppekm0F9bh1ryDeJfNl1yIuysmvd-9uQ>";
+
+/**
+ * True when FCM_VAPID_KEY contains a real key rather than an empty or
+ * angle-bracket placeholder value.
+ * @param {string} [key]
+ * @returns {boolean}
+ */
+export function isFcmVapidKeyConfigured(key = FCM_VAPID_KEY) {
+  if (typeof key !== "string") return false;
+  const trimmed = key.trim();
+  if (!trimmed) return false;
+  if (/^<.*>$/.test(trimmed)) return false;
+  if (/PASTE/i.test(trimmed)) return false;
+  return true;
+}
 export const PRIVACY_NOTICE = [
   "We, " + SCHOOL_NAME + ", are the personal data controller of the services provided through this QR attendance system (the “Service”). Our office is located at " + SCHOOL_ADDRESS + ".",
   "",

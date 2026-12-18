@@ -3,10 +3,14 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#F6F3EC">
-    <title>Parent Portal — School attendance</title>
+    <meta name="theme-color" content="#1E7D3A">
+    <title>Parent portal — School attendance</title>
+    <link rel="manifest" href="manifest.json">
     <link rel="icon" type="image/png" href="img/school-logo.png">
+    <link rel="apple-touch-icon" href="img/icons/icon-192.png">
     <link rel="stylesheet" href="css/styles.css">
+    <script src="https://www.gstatic.com/firebasejs/13.1.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/13.1.0/firebase-messaging-compat.js"></script>
     <script type="module" src="js/site-config.js"></script>
     <script type="module" src="js/parent.js"></script>
   </head>
@@ -122,9 +126,9 @@
               <input type="checkbox" id="pref-email" data-pref="email">
               <span>Email notifications</span>
             </label>
-            <label class="parent-pref-toggle parent-pref-toggle--disabled" for="pref-push">
-              <input type="checkbox" id="pref-push" data-pref="push" disabled>
-              <span>Push notifications <span class="parent-pref-soon">Coming soon</span></span>
+            <label class="parent-pref-toggle" for="pref-push">
+              <input type="checkbox" id="pref-push" data-pref="push">
+              <span>Push notifications (this device)</span>
             </label>
           </fieldset>
           <fieldset class="parent-prefs-group">
@@ -150,6 +154,8 @@
               <span>Early departure</span>
             </label>
           </fieldset>
+          <p class="form-message parent-push-message" id="push-message" role="status" aria-live="polite"></p>
+          <button class="btn btn-secondary btn-sm parent-install-button" id="install-app-button" type="button" hidden>Install app</button>
           <p class="form-message" id="prefs-message" role="status" aria-live="polite"></p>
         </div>
       </section>

@@ -623,6 +623,89 @@ try {
     "parent cannot delete own parents doc"
   );
 
+  // --- Parent device tokens (parents/{uid}/devices/{sha256(token)}) ---
+  const DEVICE_A = "device-a-1";
+  const devicePayload = {
+    token: "fcm-token-for-parent-a-device",
+    createdAt: serverTimestamp(),
+    lastSeen: serverTimestamp(),
+    userAgent: "Mozilla/5.0 Test"
+  };
+
+  // Parent A can manage their own device doc.
+  await expectSucceeds(
+    setDoc(doc(parentA, "parents", "parent-a", "devices", DEVICE_A), devicePayload),
+    "parent can create own device doc"
+  );
+  await expectSucceeds(
+    getDoc(doc(parentA, "parents", "parent-a", "devices", DEVICE_A)),
+    "parent can read own device doc"
+  );
+  await expectSucceeds(
+    getDocs(collection(parentA, "parents", "parent-a", "devices")),
+    "parent can list own device docs"
+  );
+  await expectSucceeds(
+    updateDoc(doc(parentA, "parents", "parent-a", "devices", DEVICE_A), {
+      lastSeen: serverTimestamp()
+    }),
+    "parent can update lastSeen on own device doc"
+  );
+
+  // Another parent cannot read or write it.
+  await expectFails(
+    getDoc(doc(parentB, "parents", "parent-a", "devices", DEVICE_A)),
+    "another parent cannot read device doc"
+  );
+  await expectFails(
+    getDocs(collection(parentB, "parents", "parent-a", "devices")),
+    "another parent cannot list device docs"
+  );
+  await expectFails(
+    setDoc(doc(parentB, "parents", "parent-a", "devices", "device-b-write"), devicePayload),
+    "another parent cannot create device doc"
+  );
+  await expectFails(
+    updateDoc(doc(parentB, "parents", "parent-a", "devices", DEVICE_A), {
+      lastSeen: serverTimestamp()
+    }),
+    "another parent cannot update device doc"
+  );
+  await expectFails(
+    deleteDoc(doc(parentB, "parents", "parent-a", "devices", DEVICE_A)),
+    "another parent cannot delete device doc"
+  );
+
+  // Staff cannot read or write it.
+  await expectFails(
+    getDoc(doc(staff, "parents", "parent-a", "devices", DEVICE_A)),
+    "staff cannot read device doc"
+  );
+  await expectFails(
+    getDocs(collection(staff, "parents", "parent-a", "devices")),
+    "staff cannot list device docs"
+  );
+  await expectFails(
+    setDoc(doc(staff, "parents", "parent-a", "devices", "staff-device"), devicePayload),
+    "staff cannot create device doc"
+  );
+  await expectFails(
+    updateDoc(doc(staff, "parents", "parent-a", "devices", DEVICE_A), {
+      lastSeen: serverTimestamp()
+    }),
+    "staff cannot update device doc"
+  );
+  await expectFails(
+    deleteDoc(doc(staff, "parents", "parent-a", "devices", DEVICE_A)),
+    "staff cannot delete device doc"
+  );
+
+  // Parent A can delete their own device doc when disabling push.
+  await expectSucceeds(
+    deleteDoc(doc(parentA, "parents", "parent-a", "devices", DEVICE_A)),
+    "parent can delete own device doc"
+  );
+
   // Staff can read/list parents docs (needed by Apps Script worker)
   await expectSucceeds(getDoc(doc(staff, "parents", "parent-a")), "staff can get parent prefs doc");
   await expectSucceeds(

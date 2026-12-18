@@ -23,6 +23,16 @@ service cloud.firestore {
         && request.auth.token.email_verified == true;
     }
 
+    // Helper function: true when the caller is the verified parent who owns
+    // parents/{uid} — UID matches and the parent document email matches the
+    // auth token email. Used by the device-token subcollection.
+    function isParentOwner(uid) {
+      return isParent()
+        && request.auth.uid == uid
+        && exists(/databases/$(database)/documents/parents/$(uid))
+        && get(/databases/$(database)/documents/parents/$(uid)).data.email == request.auth.token.email.lower();
+    }
+
     // Helper function: checks if the authenticated user's email matches the
     // guardianEmail field on the given resource (student or attendance document).
     // Both are compared in lowercase.
@@ -397,6 +407,31 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
 
       allow delete: if false;
+    }
+
+    // Parent notification devices — subcollection
+    // parents/{uid}/devices/{deviceId}. Doc ID = sha256(token) computed by the
+    // parent portal. Only the verified parent who owns parents/{uid} may read
+    // or write these documents; staff and other parents cannot read tokens.
+    match /parents/{uid}/devices/{deviceId} {
+      allow get, list: if isParentOwner(uid);
+
+      allow create: if isParentOwner(uid)
+        && request.resource.data.keys().hasAll(['token', 'createdAt', 'lastSeen', 'userAgent'])
+        && request.resource.data.keys().hasOnly(['token', 'createdAt', 'lastSeen', 'userAgent'])
+        && request.resource.data.token is string
+        && request.resource.data.token.size() > 0
+        && request.resource.data.token.size() <= 4096
+        && request.resource.data.userAgent is string
+        && request.resource.data.userAgent.size() <= 512
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastSeen == request.time;
+
+      allow update: if isParentOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen'])
+        && request.resource.data.lastSeen == request.time;
+
+      allow delete: if isParentOwner(uid);
     }
 
     // Settings document — Phase 6A

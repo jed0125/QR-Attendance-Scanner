@@ -169,9 +169,9 @@ assert(settingsRule.includes("request.resource.data.absentAfter.matches('^([01]\
 assert(settingsRule.includes("request.resource.data.holidays is list"), "existing holidays type validation unchanged");
 assert(settingsRule.includes("request.resource.data.holidays.size() <= 100"), "existing holidays max validation unchanged");
 
-// 9. Count the number of allow statements (18 pre-Task-A + 5 parents allow lines = 23)
+// 9. Count the number of allow statements (18 pre-Task-A + 5 parents allow lines + 4 devices allow lines = 27)
 const allowLines = rules.split("\n").filter(l => /^\s*allow /.test(l));
-assert(allowLines.length === 23, `total allow statements = ${allowLines.length} (expected 23: 18 + 5 parents rules)`);
+assert(allowLines.length === 27, `total allow statements = ${allowLines.length} (expected 27: 18 + 5 parents + 4 devices rules)`);
 
 console.log(`\nFirestore rules test results: Total: ${pass + fail} | PASS: ${pass} | FAIL: ${fail}`);
 process.exit(fail > 0 ? 1 : 0);

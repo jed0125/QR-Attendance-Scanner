@@ -14,6 +14,13 @@ import {
 } from "./school-calendar.js";
 import { maskEmail, setSchoolNameFromSettings } from "./site-config.js";
 import {
+  updateManifestName,
+  getPushCapability,
+  enablePushDevice,
+  disablePushDevice,
+  refreshDeviceLastSeen
+} from "./push-notifications.js";
+import {
   DEFAULT_PARENT_PREFS,
   normalizeParentPrefs,
   NOTIFICATION_TYPE_LABELS,
@@ -53,6 +60,8 @@ const absentDatesList = document.querySelector("#absent-dates");
 const notificationList = document.querySelector("#notification-list");
 const notificationEmpty = document.querySelector("#notification-empty");
 const prefsMessage = document.querySelector("#prefs-message");
+const pushMessage = document.querySelector("#push-message");
+const installAppButton = document.querySelector("#install-app-button");
 const prefInputs = document.querySelectorAll("input[data-pref]");
 const emptyState = document.querySelector("#empty-state");
 
@@ -69,6 +78,8 @@ let currentYear = new Date().getFullYear();
 let parentDocRef = null;
 let parentPrefs = { ...DEFAULT_PARENT_PREFS };
 let prefsSaving = false;
+let pushBusy = false;
+let deferredInstallPrompt = null;
 let todayRefreshTimer = null;
 
 // Hide page content until auth resolves
@@ -94,6 +105,7 @@ onAuthStateChanged(auth, async (user) => {
   await loadSettings();
   await loadStudents();
   startTodayRefreshTimer();
+  void refreshPushState(currentUser);
 });
 
 // Sign out handler
@@ -177,8 +189,8 @@ function renderPreferences() {
     const key = input.dataset.pref;
     if (!key) return;
     if (key === "push") {
-      input.checked = true;
-      input.disabled = true;
+      input.checked = parentPrefs.push === true;
+      input.disabled = prefsSaving || pushBusy;
       return;
     }
     input.checked = parentPrefs[key] === true;
@@ -193,9 +205,98 @@ function readPreferencesFromControls() {
     if (!key || key === "push") return;
     next[key] = Boolean(input.checked);
   });
-  // Push stays true (channel not processed in Task A) and is displayed disabled.
-  next.push = true;
+  // Push is managed by the per-device enable/disable flow; keep the stored value.
+  next.push = parentPrefs.push === true;
   return normalizeParentPrefs(next);
+}
+
+function showPushMessage(message, isError = false) {
+  if (!pushMessage) return;
+  pushMessage.textContent = message || "";
+  pushMessage.style.color = isError ? "#b42318" : "var(--color-text-muted)";
+}
+
+async function saveParentPrefs(nextPrefs) {
+  if (!parentDocRef) return { ok: false };
+  const previous = parentPrefs;
+  parentPrefs = normalizeParentPrefs(nextPrefs);
+  renderPreferences();
+  try {
+    await setDoc(parentDocRef, {
+      prefs: parentPrefs,
+      updatedAt: serverTimestamp()
+    }, { merge: true });
+    return { ok: true };
+  } catch (error) {
+    console.error("Unable to save parent preferences:", error);
+    parentPrefs = previous;
+    renderPreferences();
+    return { ok: false };
+  }
+}
+
+async function handlePushToggleChange(event) {
+  const input = event.currentTarget;
+  const wantEnable = input.checked;
+  if (pushBusy || !currentUser) {
+    renderPreferences();
+    return;
+  }
+  pushBusy = true;
+  renderPreferences();
+  try {
+    if (wantEnable) {
+      const capability = getPushCapability();
+      if (!capability.supported) {
+        showPushMessage(capability.message, true);
+        return;
+      }
+      showPushMessage("Enabling push notifications on this device…");
+      const result = await enablePushDevice({ uid: currentUser.uid });
+      if (!result.ok) {
+        showPushMessage(result.message || "Unable to enable push notifications.", true);
+        return;
+      }
+      const saved = await saveParentPrefs({ ...parentPrefs, push: true });
+      if (!saved.ok) {
+        showPushMessage("This device was registered, but your preference could not be saved. Please try again.", true);
+        return;
+      }
+      showPushMessage("Push notifications enabled on this device.");
+    } else {
+      showPushMessage("Disabling push notifications on this device…");
+      const result = await disablePushDevice({ uid: currentUser.uid });
+      if (!result.ok) {
+        showPushMessage(result.message || "Unable to disable push notifications.", true);
+        return;
+      }
+      const hasOtherDevices = result.remainingDevices > 0;
+      const saved = await saveParentPrefs({ ...parentPrefs, push: hasOtherDevices });
+      if (!saved.ok) {
+        showPushMessage("This device was removed, but your preference could not be saved. Please try again.", true);
+        return;
+      }
+      showPushMessage(hasOtherDevices
+        ? "Push notifications disabled on this device. Other devices are still registered."
+        : "Push notifications disabled on this device.");
+    }
+  } finally {
+    pushBusy = false;
+    renderPreferences();
+  }
+}
+
+async function refreshPushState(user) {
+  if (!user) return;
+  try {
+    if (!getPushCapability().supported) return;
+    const result = await refreshDeviceLastSeen({ uid: user.uid });
+    if (result && result.code === "permission_denied" && parentPrefs.push === true) {
+      showPushMessage("Notifications are blocked for this site in your browser settings. Allow notifications so this device can receive push alerts.", true);
+    }
+  } catch (error) {
+    console.warn("Push state refresh skipped:", error);
+  }
 }
 
 async function savePreferences() {
@@ -231,10 +332,40 @@ async function savePreferences() {
 
 prefInputs.forEach((input) => {
   if (input.dataset.pref === "push") {
-    input.disabled = true;
+    input.addEventListener("change", handlePushToggleChange);
     return;
   }
   input.addEventListener("change", savePreferences);
+});
+
+// Android/Chrome install prompt: show the Install button only when the browser
+// fires beforeinstallprompt (i.e. the PWA is installable and not yet installed).
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  if (installAppButton) installAppButton.hidden = false;
+});
+
+if (installAppButton) {
+  installAppButton.addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    installAppButton.disabled = true;
+    try {
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+    } catch (error) {
+      console.warn("Install prompt failed:", error);
+    }
+    deferredInstallPrompt = null;
+    installAppButton.disabled = false;
+    installAppButton.hidden = true;
+  });
+}
+
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  if (installAppButton) installAppButton.hidden = true;
+  showPushMessage("App installed. Open it from your Home Screen for the full experience.");
 });
 
 function startTodayRefreshTimer() {
@@ -266,6 +397,7 @@ async function loadSettings() {
     settings = { ...DEFAULT_SETTINGS };
   }
   setSchoolNameFromSettings(settings);
+  void updateManifestName(settings.schoolName);
 }
 
 // Load approved children for this guardian
