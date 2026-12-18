@@ -4528,6 +4528,357 @@ body.page-scanner {
   margin: 6px 0 0;
   color: var(--color-text-muted);
   font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.holiday-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.holiday-calendar {
+  margin: 14px 0 16px;
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-cream);
+}
+
+.holiday-calendar__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.holiday-calendar__nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.holiday-calendar__month {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.holiday-calendar__month-label {
+  min-width: 128px;
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.holiday-calendar__nav-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 4px 10px;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.holiday-year-select {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-white);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.holiday-calendar__tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.holiday-range-toggle[aria-pressed="true"] {
+  background: var(--color-green-chip-bg);
+  border-color: var(--color-school-green);
+  color: var(--color-school-green-dark);
+  font-weight: 700;
+}
+
+.holiday-presets {
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--color-school-yellow);
+  border-radius: var(--radius);
+  background: #FFFAEB;
+}
+
+.holiday-presets__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.holiday-presets__head .field {
+  margin: 0;
+  min-width: 120px;
+}
+
+.holiday-presets__note {
+  margin: 10px 0 0;
+  color: var(--color-amber-text);
+}
+
+.holiday-preset-preview {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(245, 180, 0, 0.45);
+}
+
+.holiday-preset-preview__title {
+  margin: 0 0 8px;
+  color: var(--color-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.holiday-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.holiday-preset-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.8fr) minmax(180px, 1.6fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.holiday-preset-row input[type="date"],
+.holiday-preset-row input[type="text"] {
+  min-height: 40px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-white);
+}
+
+.holiday-preset-preview__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.holiday-calendar__weekdays,
+.holiday-calendar__grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.holiday-calendar__weekdays {
+  margin-top: 14px;
+  color: var(--color-text-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.holiday-calendar__grid {
+  margin-top: 4px;
+}
+
+.holiday-day {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--color-white);
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.holiday-day:hover {
+  border-color: var(--color-school-green);
+  background: var(--color-green-chip-bg);
+}
+
+.holiday-day:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.holiday-day-spacer {
+  min-height: 44px;
+}
+
+.holiday-day--weekend {
+  background: var(--color-grey-chip-bg);
+  color: var(--color-text-muted);
+}
+
+.holiday-day--holiday {
+  background: var(--color-school-yellow);
+  border-color: #D99F00;
+  color: var(--color-school-green-dark);
+}
+
+.holiday-day--today {
+  box-shadow: inset 0 0 0 2px var(--color-school-green);
+}
+
+.holiday-day--selected {
+  border-color: var(--color-school-green);
+  box-shadow: inset 0 0 0 2px var(--color-school-green);
+  background: var(--color-green-chip-bg);
+}
+
+.holiday-day--holiday.holiday-day--selected {
+  background: linear-gradient(135deg, var(--color-school-yellow) 55%, var(--color-green-chip-bg) 55%);
+}
+
+.holiday-calendar__hint {
+  margin: 10px 0 0;
+}
+
+.holiday-selection {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-white);
+}
+
+.holiday-selection .field {
+  margin: 0;
+}
+
+.field-optional {
+  color: var(--color-text-muted);
+  font-weight: 400;
+}
+
+.holiday-selection__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.holiday-selection__summary {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+}
+
+.holiday-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.holiday-list-head__title {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.holiday-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 10px;
+}
+
+.holiday-group__title {
+  margin: 0 0 6px;
+  color: var(--color-text-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.holiday-group__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.holiday-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  max-width: 100%;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-white);
+  font-size: 0.875rem;
+}
+
+.holiday-chip__date {
+  font-weight: 700;
+  color: var(--color-ink);
+}
+
+.holiday-chip__name {
+  color: var(--color-text-muted);
+}
+
+.holiday-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-danger);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.holiday-chip__remove:hover {
+  background: var(--color-danger-bg);
+}
+
+.holiday-empty {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius);
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.holiday-past-note {
+  margin: 12px 0 0;
 }
 
 .settings-save {
@@ -4842,6 +5193,68 @@ body.page-scanner {
   .admin-gate-card .btn {
     width: 100%;
     align-self: stretch;
+  }
+
+  .holiday-card__head {
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .holiday-calendar {
+    padding: 10px;
+  }
+
+  .holiday-calendar__toolbar {
+    align-items: stretch;
+  }
+
+  .holiday-calendar__nav {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .holiday-calendar__month {
+    justify-content: center;
+    flex: 1;
+  }
+
+  .holiday-calendar__month-label {
+    min-width: 0;
+  }
+
+  .holiday-calendar__tools {
+    width: 100%;
+  }
+
+  .holiday-calendar__tools .btn {
+    flex: 1 1 auto;
+  }
+
+  .holiday-day {
+    min-height: 44px;
+    font-size: 0.875rem;
+  }
+
+  .holiday-selection__actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .holiday-preset-row {
+    grid-template-columns: 1fr;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .holiday-preset-row:last-child {
+    border-bottom: none;
+  }
+
+  .holiday-preset-row .holiday-chip__remove {
+    justify-self: start;
+  }
+
+  .holiday-preset-preview__actions .btn {
+    flex: 1 1 auto;
   }
 
   .privacy-card {

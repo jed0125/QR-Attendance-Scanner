@@ -15,7 +15,9 @@ export const DEFAULT_SETTINGS = {
   schoolDays: [1, 2, 3, 4, 5], // Monday-Friday (1=Monday, 7=Sunday)
   lateAfter: "08:00",    // HH:MM 24-hour
   absentAfter: "10:00",  // HH:MM 24-hour
-  holidays: []           // array of YYYY-MM-DD strings
+  holidays: [],          // array of YYYY-MM-DD strings
+  holidayNames: {},      // map of YYYY-MM-DD -> holiday name (max 60 chars)
+  holidayLog: []         // capped audit log: {date, action, by, at}
 };
 
 /**
@@ -46,6 +48,237 @@ export function todayLogDay() {
  */
 export function weekdayMon1(logDay) {
   return ((logDay + 3) % 7) + 1;
+}
+
+// ---------------------------------------------------------------------------
+// Date-only string helpers (YYYY-MM-DD)
+//
+// These helpers deliberately use plain strings and integer civil-date math.
+// They never construct a Date in UTC and never call toISOString(), so a date
+// such as "2026-06-15" cannot shift by a day because of the machine timezone.
+// ---------------------------------------------------------------------------
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const HOLIDAY_NAME_MAX = 60;
+const HOLIDAY_LOG_MAX = 50;
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+/**
+ * Number of days in a calendar month.
+ * @param {number} year
+ * @param {number} month - 1-12
+ * @returns {number}
+ */
+export function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+/**
+ * Build a YYYY-MM-DD string from calendar parts.
+ * @param {number} year
+ * @param {number} month - 1-12
+ * @param {number} day
+ * @returns {string}
+ */
+export function formatDateString(year, month, day) {
+  return `${String(year).padStart(4, "0")}-${pad2(month)}-${pad2(day)}`;
+}
+
+/**
+ * Check that a value is a real calendar date in YYYY-MM-DD form.
+ * @param {string} dateStr
+ * @returns {boolean}
+ */
+export function isValidDateString(dateStr) {
+  if (typeof dateStr !== "string" || !DATE_ONLY_RE.test(dateStr)) return false;
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  const day = Number(dateStr.slice(8, 10));
+  return year >= 1
+    && month >= 1 && month <= 12
+    && day >= 1 && day <= daysInMonth(year, month);
+}
+
+// Howard Hinnant's civil-date algorithms, using integer arithmetic only.
+function daysFromCivil(year, month, day) {
+  const y = year - (month <= 2 ? 1 : 0);
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+function civilFromDays(z) {
+  const shifted = z + 719468;
+  const era = Math.floor(shifted / 146097);
+  const doe = shifted - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  let year = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  year += month <= 2 ? 1 : 0;
+  return { year, month, day };
+}
+
+/**
+ * Add a number of calendar days to a date string.
+ * @param {string} dateStr - YYYY-MM-DD
+ * @param {number} days - positive or negative integer
+ * @returns {string|null} YYYY-MM-DD, or null for an invalid input
+ */
+export function addDaysToDateString(dateStr, days) {
+  if (!isValidDateString(dateStr) || !Number.isInteger(days)) return null;
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  const day = Number(dateStr.slice(8, 10));
+  const result = civilFromDays(daysFromCivil(year, month, day) + days);
+  return formatDateString(result.year, result.month, result.day);
+}
+
+/**
+ * Weekday for a date string, with Sunday = 0 ... Saturday = 6.
+ * @param {string} dateStr - YYYY-MM-DD
+ * @returns {number|null}
+ */
+export function weekdaySun0ForDate(dateStr) {
+  if (!isValidDateString(dateStr)) return null;
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  const day = Number(dateStr.slice(8, 10));
+  // 1970-01-01 was a Thursday (4).
+  return ((daysFromCivil(year, month, day) + 4) % 7 + 7) % 7;
+}
+
+/**
+ * Today's calendar date in Asia/Manila as YYYY-MM-DD.
+ * @returns {string}
+ */
+export function todayDateString() {
+  const result = civilFromDays(todayLogDay());
+  return formatDateString(result.year, result.month, result.day);
+}
+
+/**
+ * Enumerate every date from start to end inclusive.
+ * Returns an empty list for invalid or reversed ranges.
+ * @param {string} start - YYYY-MM-DD
+ * @param {string} end - YYYY-MM-DD
+ * @returns {string[]}
+ */
+export function enumerateDateRange(start, end) {
+  if (!isValidDateString(start) || !isValidDateString(end)) return [];
+  const startDay = daysFromCivil(
+    Number(start.slice(0, 4)), Number(start.slice(5, 7)), Number(start.slice(8, 10))
+  );
+  const endDay = daysFromCivil(
+    Number(end.slice(0, 4)), Number(end.slice(5, 7)), Number(end.slice(8, 10))
+  );
+  if (startDay > endDay) return [];
+
+  const dates = [];
+  for (let day = startDay; day <= endDay; day++) {
+    const result = civilFromDays(day);
+    dates.push(formatDateString(result.year, result.month, result.day));
+  }
+  return dates;
+}
+
+/**
+ * Merge holiday dates, ignoring duplicates/invalid values and enforcing a cap.
+ * @param {string[]} existing
+ * @param {string[]} additions
+ * @param {number} [limit=100]
+ * @returns {{holidays: string[], added: string[], duplicates: string[], overflow: string[], invalid: string[]}}
+ */
+export function mergeHolidayDates(existing = [], additions = [], limit = 100) {
+  const max = Number.isInteger(limit) && limit >= 0 ? limit : 100;
+  const holidays = [];
+  const seen = new Set();
+  const duplicates = [];
+  const overflow = [];
+  const invalid = [];
+
+  function consider(dateStr, isAddition) {
+    if (!isValidDateString(dateStr)) {
+      if (isAddition) invalid.push(dateStr);
+      return false;
+    }
+    if (seen.has(dateStr)) {
+      if (isAddition) duplicates.push(dateStr);
+      return false;
+    }
+    if (holidays.length >= max) {
+      if (isAddition) overflow.push(dateStr);
+      return false;
+    }
+    seen.add(dateStr);
+    holidays.push(dateStr);
+    return true;
+  }
+
+  for (const dateStr of Array.isArray(existing) ? existing : []) {
+    consider(dateStr, false);
+  }
+
+  const added = [];
+  for (const dateStr of Array.isArray(additions) ? additions : []) {
+    if (consider(dateStr, true)) added.push(dateStr);
+  }
+
+  holidays.sort();
+  added.sort();
+  return { holidays, added, duplicates, overflow, invalid };
+}
+
+/**
+ * Trim a holiday name and enforce the 60-character maximum.
+ * @param {string} name
+ * @returns {string}
+ */
+export function normalizeHolidayName(name) {
+  return String(name ?? "").trim().slice(0, HOLIDAY_NAME_MAX);
+}
+
+/**
+ * Remove names for dates that are not in the holiday list.
+ * @param {Object} names - map of date -> name
+ * @param {string[]} holidays
+ * @returns {Object}
+ */
+export function sanitizeHolidayNames(names, holidays) {
+  const allowed = new Set(Array.isArray(holidays) ? holidays : []);
+  const result = {};
+  if (!names || typeof names !== "object") return result;
+
+  for (const [dateStr, name] of Object.entries(names)) {
+    if (!allowed.has(dateStr) || typeof name !== "string") continue;
+    const normalized = normalizeHolidayName(name);
+    if (normalized) result[dateStr] = normalized;
+  }
+  return result;
+}
+
+/**
+ * Keep only the most recent entries in the holiday audit log.
+ * @param {Object[]} log
+ * @param {number} [limit=50]
+ * @returns {Object[]}
+ */
+export function capHolidayLog(log, limit = HOLIDAY_LOG_MAX) {
+  if (!Array.isArray(log)) return [];
+  return log.slice(-limit);
 }
 
 /**

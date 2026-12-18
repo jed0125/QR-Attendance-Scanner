@@ -286,6 +286,8 @@ service cloud.firestore {
     // Fields: schoolYearStart (YYYY-MM-DD), schoolYearEnd (YYYY-MM-DD),
     // schoolDays (array of ints 1-7, 1=Monday), lateAfter (HH:MM),
     // absentAfter (HH:MM), holidays (array of YYYY-MM-DD, max 100),
+    // holidayNames (optional map of YYYY-MM-DD -> name, max 100 entries),
+    // holidayLog (optional array of audit entries, max 50),
     // updatedAt (server timestamp), updatedBy (staff UID).
     match /settings/school {
       // Any signed-in user (staff or verified parent) may read the settings.
@@ -306,6 +308,8 @@ service cloud.firestore {
           'lateAfter',
           'absentAfter',
           'holidays',
+          'holidayNames',
+          'holidayLog',
           'updatedAt',
           'updatedBy'
         ])
@@ -324,6 +328,22 @@ service cloud.firestore {
         // The admin settings page already validates date format in JavaScript
         && request.resource.data.holidays is list
         && request.resource.data.holidays.size() <= 100
+        // holidayNames is optional for backward compatibility. Names may only
+        // exist for dates already in holidays; keys must be YYYY-MM-DD strings.
+        // Per-name 60-char limit is enforced in the admin UI/helpers and tests
+        // (rules cannot iterate map values); total value length is capped here.
+        && (!request.resource.data.keys().hasAny(['holidayNames'])
+          || (request.resource.data.holidayNames is map
+            && request.resource.data.holidayNames.size() <= 100
+            && request.resource.data.holidayNames.keys().hasOnly(request.resource.data.holidays)
+            && request.resource.data.holidayNames.keys().join(',').matches('^$|^\\d{4}-\\d{2}-\\d{2}(,\\d{4}-\\d{2}-\\d{2})*$')
+            && request.resource.data.holidayNames.values().join('').size() <= 6000))
+        // holidayLog is optional for backward compatibility and capped at 50.
+        // Per-entry shape/action/date validation is enforced in the admin
+        // UI/helpers and tests (rules cannot iterate list entries).
+        && (!request.resource.data.keys().hasAny(['holidayLog'])
+          || (request.resource.data.holidayLog is list
+            && request.resource.data.holidayLog.size() <= 50))
         && request.resource.data.updatedAt == request.time
         && request.resource.data.updatedBy == request.auth.uid;
 

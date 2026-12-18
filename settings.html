@@ -80,21 +80,80 @@
           </div>
 
           <!-- Holidays Card -->
-          <div class="card settings-card">
-            <h3 class="settings-card__title settings-card__title--tight">Holidays</h3>
-            <p class="settings-card__hint settings-card__hint--flush">Non-school dates when attendance is not taken (maximum 100).</p>
-            <div class="holiday-list" id="holiday-list" role="list" aria-label="Holiday dates">
-              <!-- Holiday items inserted here -->
-            </div>
-            <div class="filter-row holiday-add-row">
-              <div class="field filter-field holiday-add-field">
-                <label for="holiday-input">Add holiday</label>
-                <input type="date" id="holiday-input" name="holidayInput" aria-describedby="holiday-error">
+          <div class="card settings-card holiday-card">
+            <div class="holiday-card__head">
+              <div>
+                <h3 class="settings-card__title settings-card__title--tight">Holidays</h3>
+                <p class="settings-card__hint settings-card__hint--flush">Non-school dates when attendance is not taken (maximum 100).</p>
               </div>
-              <button type="button" class="btn btn-secondary holiday-add-button" id="add-holiday-button">Add</button>
+              <p class="form-message settings-holiday-count" id="holiday-count" aria-live="polite">0 / 100 holidays</p>
             </div>
-            <p class="field-error" id="holiday-error"></p>
-            <p class="form-message settings-holiday-count" id="holiday-count">0 / 100 holidays</p>
+
+            <div class="holiday-calendar" id="holiday-calendar">
+              <div class="holiday-calendar__toolbar">
+                <div class="holiday-calendar__nav">
+                  <button type="button" class="btn btn-secondary holiday-calendar__nav-btn" id="holiday-prev-month" aria-label="Previous month">‹</button>
+                  <div class="holiday-calendar__month">
+                    <h4 class="holiday-calendar__month-label" id="holiday-month-label" aria-live="polite"></h4>
+                    <label class="visually-hidden" for="holiday-year-select">Calendar year</label>
+                    <select class="holiday-year-select" id="holiday-year-select" aria-label="Calendar year"></select>
+                  </div>
+                  <button type="button" class="btn btn-secondary holiday-calendar__nav-btn" id="holiday-next-month" aria-label="Next month">›</button>
+                </div>
+                <div class="holiday-calendar__tools">
+                  <button type="button" class="btn btn-secondary btn-sm holiday-range-toggle" id="holiday-range-toggle" aria-pressed="false">Range</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="holiday-presets-button" aria-expanded="false" aria-controls="holiday-presets">Presets</button>
+                </div>
+              </div>
+
+              <div class="holiday-presets" id="holiday-presets" hidden>
+                <div class="holiday-presets__head">
+                  <div class="field">
+                    <label for="preset-year">Preset year</label>
+                    <input type="number" id="preset-year" min="1900" max="2200" step="1" inputmode="numeric">
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="preset-generate">Preview common fixed-date PH holidays</button>
+                </div>
+                <p class="settings-card__hint holiday-presets__note">Common fixed-date Philippine holidays only. Movable holidays (Holy Week, Eid, National Heroes Day, etc.) and DepEd-announced suspensions must be verified against the official DepEd calendar. Nothing is added until you confirm the preview below.</p>
+                <div class="holiday-preset-preview" id="preset-preview" hidden>
+                  <p class="holiday-preset-preview__title">Edit or remove rows, then confirm:</p>
+                  <div class="holiday-preset-list" id="preset-preview-list"></div>
+                  <div class="holiday-preset-preview__actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="preset-add-preview">Add previewed dates</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="preset-cancel">Cancel</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="holiday-calendar__weekdays" aria-hidden="true">
+                <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
+              </div>
+              <div class="holiday-calendar__grid" id="holiday-calendar-grid" role="grid" aria-labelledby="holiday-month-label"></div>
+              <p class="settings-card__hint holiday-calendar__hint" id="holiday-calendar-hint">Click a day to select it. Shift-click or turn on Range to select a span. Use arrow keys and Enter/Space in the calendar.</p>
+            </div>
+
+            <div class="holiday-selection">
+              <div class="field">
+                <label for="holiday-name">Name for selected days <span class="field-optional">(optional)</span></label>
+                <input type="text" id="holiday-name" maxlength="60" placeholder="e.g. Holy Week" autocomplete="off">
+                <p class="field-hint">Applied to the days being added.</p>
+              </div>
+              <div class="holiday-selection__actions">
+                <button type="button" class="btn btn-primary" id="add-selected-holidays" disabled>Add selected</button>
+                <button type="button" class="btn btn-secondary" id="clear-holiday-selection" disabled>Clear selection</button>
+              </div>
+              <p class="holiday-selection__summary" id="holiday-selection-summary" aria-live="polite">No days selected.</p>
+            </div>
+
+            <p class="field-error" id="holiday-error" role="status" aria-live="polite"></p>
+
+            <div class="holiday-list-head">
+              <h4 class="holiday-list-head__title">Holiday list</h4>
+            </div>
+            <div class="holiday-groups" id="holiday-list" role="list" aria-label="Holiday dates">
+              <!-- Holiday chips grouped by month inserted here -->
+            </div>
+            <p class="settings-card__hint holiday-past-note">Past dates may be added or removed, but past attendance reports will not be recalculated.</p>
           </div>
 
           <p class="form-message" id="form-message" role="status" aria-live="polite"></p>

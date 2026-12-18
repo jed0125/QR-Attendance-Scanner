@@ -377,6 +377,29 @@
       });
       assertEqual(result.status, "no_class", "Day after withdrawal with time-in is no_class");
 
+      // Test 28: date-only string arithmetic and range helpers
+      assertEqual(Cal.addDaysToDateString("2025-12-31", 1), "2026-01-01", "addDaysToDateString crosses year boundary");
+      assertEqual(Cal.enumerateDateRange("2026-01-30", "2026-02-02").length, 4, "enumerateDateRange crosses month boundary");
+      assertEqual(Cal.enumerateDateRange("2025-12-30", "2026-01-02").length, 4, "enumerateDateRange crosses year boundary");
+      assertEqual(Cal.isValidDateString("2026-02-29"), false, "isValidDateString rejects non-leap Feb 29");
+      assertEqual(Cal.isValidDateString("2024-02-29"), true, "isValidDateString accepts leap Feb 29");
+
+      // Test 29: mergeHolidayDates duplicate and limit behavior
+      const mergedHolidays = Cal.mergeHolidayDates([], ["2026-01-01", "2026-01-01"], 100);
+      assertEqual(mergedHolidays.holidays.length, 1, "mergeHolidayDates removes duplicates");
+      assertEqual(mergedHolidays.duplicates.length, 1, "mergeHolidayDates reports duplicates");
+      const cappedHolidays = Cal.mergeHolidayDates(
+        Array.from({ length: 100 }, (_, i) => Cal.addDaysToDateString("2026-01-01", i)),
+        ["2026-06-01"],
+        100
+      );
+      assertEqual(cappedHolidays.holidays.length, 100, "mergeHolidayDates keeps the 100 limit");
+      assertEqual(cappedHolidays.overflow.length, 1, "mergeHolidayDates reports overflow");
+
+      // Test 30: holiday name trim/cap
+      assertEqual(Cal.normalizeHolidayName("  Holy Week  "), "Holy Week", "normalizeHolidayName trims");
+      assertEqual(Cal.normalizeHolidayName("x".repeat(80)).length, 60, "normalizeHolidayName caps at 60 chars");
+
       // Summary
       const summaryDiv = document.getElementById("summary");
       summaryDiv.textContent = `Total: ${passCount + failCount} | Pass: ${passCount} | Fail: ${failCount}`;

@@ -3,7 +3,20 @@ import { getFirestore, doc, getDoc, setDoc, serverTimestamp } from "https://www.
 import { app } from "./firebase-config.js";
 import { initAuthGuard, getCurrentStaff, hidePageContent, showPageContent, signOutAndRedirect } from "./auth-guard.js";
 import { initStaffNav } from "./nav.js";
-import { DEFAULT_SETTINGS } from "./school-calendar.js";
+import {
+  DEFAULT_SETTINGS,
+  todayDateString,
+  isValidDateString,
+  formatDateString,
+  daysInMonth,
+  weekdaySun0ForDate,
+  addDaysToDateString,
+  enumerateDateRange,
+  mergeHolidayDates,
+  normalizeHolidayName,
+  sanitizeHolidayNames,
+  capHolidayLog
+} from "./school-calendar.js";
 
 const db = getFirestore(app);
 
@@ -19,9 +32,27 @@ const daysError = document.querySelector("#days-error");
 const holidayError = document.querySelector("#holiday-error");
 const holidayCount = document.querySelector("#holiday-count");
 const holidayList = document.querySelector("#holiday-list");
-const holidayInput = document.querySelector("#holiday-input");
-const addHolidayButton = document.querySelector("#add-holiday-button");
+const holidayNameInput = document.querySelector("#holiday-name");
 const dayCheckboxes = document.querySelector("#day-checkboxes");
+
+const calendarGrid = document.querySelector("#holiday-calendar-grid");
+const monthLabel = document.querySelector("#holiday-month-label");
+const yearSelect = document.querySelector("#holiday-year-select");
+const prevMonthButton = document.querySelector("#holiday-prev-month");
+const nextMonthButton = document.querySelector("#holiday-next-month");
+const rangeToggleButton = document.querySelector("#holiday-range-toggle");
+const presetsButton = document.querySelector("#holiday-presets-button");
+const presetsPanel = document.querySelector("#holiday-presets");
+const presetYearInput = document.querySelector("#preset-year");
+const presetGenerateButton = document.querySelector("#preset-generate");
+const presetPreviewPanel = document.querySelector("#preset-preview");
+const presetPreviewList = document.querySelector("#preset-preview-list");
+const presetAddPreviewButton = document.querySelector("#preset-add-preview");
+const presetCancelButton = document.querySelector("#preset-cancel");
+const addSelectedButton = document.querySelector("#add-selected-holidays");
+const clearSelectionButton = document.querySelector("#clear-holiday-selection");
+const selectionSummary = document.querySelector("#holiday-selection-summary");
+const calendarHint = document.querySelector("#holiday-calendar-hint");
 
 const DAYS_OF_WEEK = [
   { value: 1, label: "Monday" },
@@ -33,8 +64,45 @@ const DAYS_OF_WEEK = [
   { value: 7, label: "Sunday" }
 ];
 
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+];
+
+// Common fixed-date Philippine holidays only. Movable holidays and
+// DepEd-announced suspensions must be added/verified by the admin.
+const FIXED_PH_HOLIDAYS = [
+  { month: 1, day: 1, name: "New Year's Day" },
+  { month: 2, day: 25, name: "EDSA People Power Revolution Anniversary" },
+  { month: 4, day: 9, name: "Araw ng Kagitingan" },
+  { month: 5, day: 1, name: "Labor Day" },
+  { month: 6, day: 12, name: "Independence Day" },
+  { month: 8, day: 21, name: "Ninoy Aquino Day" },
+  { month: 11, day: 1, name: "All Saints' Day" },
+  { month: 11, day: 2, name: "All Souls' Day" },
+  { month: 11, day: 30, name: "Bonifacio Day" },
+  { month: 12, day: 8, name: "Feast of the Immaculate Conception" },
+  { month: 12, day: 25, name: "Christmas Day" },
+  { month: 12, day: 30, name: "Rizal Day" },
+  { month: 12, day: 31, name: "Last Day of the Year" }
+];
+
 let holidays = [];
+let holidayNames = {};
+let holidayLog = [];
 let isAdmin = false;
+let currentStaff = null;
+
+const initialToday = todayDateString();
+let viewYear = Number(initialToday.slice(0, 4));
+let viewMonth = Number(initialToday.slice(5, 7)) - 1;
+let focusedDate = initialToday;
+
+const pendingSelection = new Set();
+let lastClickedDate = null;
+let rangeMode = false;
+let presetPreview = [];
 
 // Hide page content until auth resolves
 hidePageContent();
@@ -46,6 +114,7 @@ initAuthGuard().then((staff) => {
     return;
   }
 
+  currentStaff = staff;
   initStaffNav("settings.html");
   isAdmin = staff.role === "admin";
 
@@ -65,6 +134,7 @@ initAuthGuard().then((staff) => {
   settingsSection.hidden = false;
 
   renderDayCheckboxes();
+  setupHolidayEventListeners();
   loadSettings();
 });
 
@@ -114,6 +184,20 @@ function clearFieldErrors() {
   document.querySelectorAll("input[aria-invalid]").forEach(el => el.setAttribute("aria-invalid", "false"));
 }
 
+function setHolidayMessage(message, tone = "error") {
+  holidayError.textContent = message;
+  holidayError.style.color = tone === "success"
+    ? "#28745e"
+    : tone === "warn"
+      ? "#8A4A0B"
+      : "#b42318";
+}
+
+function clearHolidayMessage() {
+  holidayError.textContent = "";
+  holidayError.style.color = "";
+}
+
 async function loadSettings() {
   showStatus("Loading settings…");
   try {
@@ -137,10 +221,31 @@ async function loadSettings() {
       if (cb) cb.checked = true;
     });
 
-    // Load holidays
-    holidays = [...(settings.holidays || [])];
-    renderHolidays();
+    // Load holidays. holidays stays an array of YYYY-MM-DD strings.
+    const loaded = mergeHolidayDates([], settings.holidays || [], 100).holidays;
+    holidays = loaded;
+    holidayNames = sanitizeHolidayNames(settings.holidayNames || {}, holidays);
+    holidayLog = capHolidayLog(Array.isArray(settings.holidayLog) ? settings.holidayLog : []);
 
+    pendingSelection.clear();
+    lastClickedDate = null;
+    rangeMode = false;
+    rangeToggleButton.setAttribute("aria-pressed", "false");
+    presetPreview = [];
+    presetPreviewPanel.hidden = true;
+    presetsPanel.hidden = true;
+    presetsButton.setAttribute("aria-expanded", "false");
+
+    const today = todayDateString();
+    viewYear = Number(today.slice(0, 4));
+    viewMonth = Number(today.slice(5, 7)) - 1;
+    focusedDate = today;
+    populateYearSelect(viewYear);
+    presetYearInput.value = String(viewYear);
+    holidayNameInput.value = "";
+
+    renderAllHolidayViews();
+    clearHolidayMessage();
     clearStatus();
   } catch (error) {
     console.error("Failed to load settings:", error);
@@ -148,91 +253,584 @@ async function loadSettings() {
   }
 }
 
-function renderHolidays() {
-  holidayList.replaceChildren();
-  holidays.sort().forEach((dateStr) => {
-    const item = document.createElement("div");
-    item.className = "holiday-item";
-    item.setAttribute("role", "listitem");
+function formatDateDisplay(dateStr) {
+  const [year, month, day] = dateStr.split("-").map(Number);
+  return `${WEEKDAY_NAMES[weekdaySun0ForDate(dateStr)]}, ${MONTH_NAMES[month - 1]} ${day}, ${year}`;
+}
 
-    const dateEl = document.createElement("span");
-    dateEl.textContent = formatDateDisplay(dateStr);
-    item.appendChild(dateEl);
+function formatShortDate(dateStr) {
+  const [, month, day] = dateStr.split("-").map(Number);
+  return `${MONTH_NAMES[month - 1]} ${day}`;
+}
 
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "holiday-remove";
-    removeBtn.textContent = "Remove";
-    removeBtn.setAttribute("aria-label", `Remove holiday ${dateStr}`);
-    removeBtn.addEventListener("click", () => removeHoliday(dateStr));
-    item.appendChild(removeBtn);
-
-    holidayList.appendChild(item);
-  });
-  updateHolidayCount();
+function formatMonthYear(dateStr) {
+  const [year, month] = dateStr.split("-").map(Number);
+  return `${MONTH_NAMES[month - 1]} ${year}`;
 }
 
 function updateHolidayCount() {
   holidayCount.textContent = `${holidays.length} / 100 holidays`;
 }
 
-function formatDateDisplay(dateStr) {
-  // dateStr is YYYY-MM-DD
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const date = new Date(y, m - 1, d);
-  return date.toLocaleDateString("en-PH", {
-    timeZone: "Asia/Manila",
-    weekday: "short",
-    year: "numeric",
-    month: "short",
-    day: "numeric"
-  });
+function renderAllHolidayViews() {
+  renderHolidays();
+  renderCalendar();
+  updateHolidayCount();
+  updateSelectionSummary();
 }
 
-function addHoliday() {
-  const dateStr = holidayInput.value;
-  if (!dateStr) {
-    holidayError.textContent = "Select a date.";
+function renderHolidays() {
+  holidayList.replaceChildren();
+  const sorted = [...holidays].sort();
+
+  if (sorted.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "holiday-empty";
+    empty.textContent = "No holidays added yet.";
+    holidayList.appendChild(empty);
+    updateHolidayCount();
     return;
   }
-  if (holidays.length >= 100) {
-    holidayError.textContent = "Maximum 100 holidays reached.";
+
+  const groups = new Map();
+  sorted.forEach((dateStr) => {
+    const monthKey = dateStr.slice(0, 7);
+    if (!groups.has(monthKey)) groups.set(monthKey, []);
+    groups.get(monthKey).push(dateStr);
+  });
+
+  for (const [monthKey, dates] of groups) {
+    const group = document.createElement("div");
+    group.className = "holiday-group";
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", formatMonthYear(monthKey + "-01"));
+
+    const title = document.createElement("h5");
+    title.className = "holiday-group__title";
+    title.textContent = formatMonthYear(monthKey + "-01");
+    group.appendChild(title);
+
+    const chips = document.createElement("div");
+    chips.className = "holiday-group__chips";
+    chips.setAttribute("role", "list");
+
+    dates.forEach((dateStr) => {
+      const name = holidayNames[dateStr] || "";
+      const chip = document.createElement("div");
+      chip.className = "holiday-chip";
+      chip.setAttribute("role", "listitem");
+
+      const dateEl = document.createElement("span");
+      dateEl.className = "holiday-chip__date";
+      dateEl.textContent = formatDateDisplay(dateStr);
+      chip.appendChild(dateEl);
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "holiday-chip__name";
+      nameEl.textContent = name || "No name";
+      chip.appendChild(nameEl);
+
+      const removeButton = document.createElement("button");
+      removeButton.type = "button";
+      removeButton.className = "holiday-chip__remove";
+      removeButton.textContent = "×";
+      removeButton.setAttribute(
+        "aria-label",
+        `Remove holiday ${dateStr}${name ? ` (${name})` : ""}`
+      );
+      removeButton.addEventListener("click", () => removeHoliday(dateStr));
+      chip.appendChild(removeButton);
+
+      chips.appendChild(chip);
+    });
+
+    group.appendChild(chips);
+    holidayList.appendChild(group);
+  }
+
+  updateHolidayCount();
+}
+
+function populateYearSelect(centerYear) {
+  const years = [];
+  for (let year = centerYear - 10; year <= centerYear + 10; year++) {
+    years.push(year);
+  }
+  if (!years.includes(viewYear)) years.push(viewYear);
+  years.sort((a, b) => a - b);
+
+  yearSelect.replaceChildren();
+  years.forEach((year) => {
+    const option = document.createElement("option");
+    option.value = String(year);
+    option.textContent = String(year);
+    yearSelect.appendChild(option);
+  });
+  yearSelect.value = String(viewYear);
+}
+
+function ensureYearOption(year) {
+  const value = String(year);
+  const exists = Array.from(yearSelect.options).some((option) => option.value === value);
+  if (exists) return;
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = value;
+  yearSelect.appendChild(option);
+  const options = Array.from(yearSelect.options).sort((a, b) => Number(a.value) - Number(b.value));
+  yearSelect.replaceChildren(...options);
+}
+
+function renderCalendar() {
+  if (!monthLabel || !calendarGrid) return;
+
+  monthLabel.textContent = `${MONTH_NAMES[viewMonth]} ${viewYear}`;
+  ensureYearOption(viewYear);
+  yearSelect.value = String(viewYear);
+  calendarGrid.replaceChildren();
+
+  const firstDate = formatDateString(viewYear, viewMonth + 1, 1);
+  const firstWeekday = weekdaySun0ForDate(firstDate);
+  const leadingSpacers = (firstWeekday + 6) % 7; // Monday-first grid
+  const numberOfDays = daysInMonth(viewYear, viewMonth + 1);
+  const today = todayDateString();
+  const visibleMonthKey = firstDate.slice(0, 7);
+  const tabbableDate = focusedDate && focusedDate.slice(0, 7) === visibleMonthKey
+    ? focusedDate
+    : firstDate;
+
+  for (let i = 0; i < leadingSpacers; i++) {
+    const spacer = document.createElement("div");
+    spacer.className = "holiday-day-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    calendarGrid.appendChild(spacer);
+  }
+
+  for (let day = 1; day <= numberOfDays; day++) {
+    const dateStr = formatDateString(viewYear, viewMonth + 1, day);
+    const weekday = weekdaySun0ForDate(dateStr);
+    const isHoliday = holidays.includes(dateStr);
+    const isSelected = pendingSelection.has(dateStr);
+    const name = holidayNames[dateStr] || "";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "holiday-day";
+    button.dataset.date = dateStr;
+    button.setAttribute("role", "gridcell");
+    button.setAttribute("aria-selected", String(isSelected));
+    button.setAttribute(
+      "aria-label",
+      `${formatDateDisplay(dateStr)}${isHoliday ? ", holiday" : ""}${name ? `: ${name}` : ""}${isSelected ? ", selected" : ""}`
+    );
+    if (dateStr === today) button.classList.add("holiday-day--today");
+    if (weekday === 0 || weekday === 6) button.classList.add("holiday-day--weekend");
+    if (isHoliday) button.classList.add("holiday-day--holiday");
+    if (isSelected) button.classList.add("holiday-day--selected");
+    if (dateStr === tabbableDate) {
+      button.tabIndex = 0;
+    } else {
+      button.tabIndex = -1;
+    }
+    button.textContent = String(day);
+    button.addEventListener("click", (event) => handleDayClick(dateStr, event));
+    calendarGrid.appendChild(button);
+  }
+}
+
+function focusDay(dateStr) {
+  const focus = () => {
+    const button = calendarGrid.querySelector(`[data-date="${dateStr}"]`);
+    if (button) button.focus();
+  };
+  if (window.requestAnimationFrame) {
+    window.requestAnimationFrame(focus);
+  } else {
+    setTimeout(focus, 0);
+  }
+}
+
+function changeMonth(delta) {
+  let nextMonth = viewMonth + delta;
+  let nextYear = viewYear;
+  if (nextMonth < 0) {
+    nextMonth = 11;
+    nextYear -= 1;
+  } else if (nextMonth > 11) {
+    nextMonth = 0;
+    nextYear += 1;
+  }
+  viewYear = nextYear;
+  viewMonth = nextMonth;
+  focusedDate = formatDateString(viewYear, viewMonth + 1, 1);
+  ensureYearOption(viewYear);
+  renderCalendar();
+}
+
+function handleDayClick(dateStr, event) {
+  const useRange = Boolean(event.shiftKey) || rangeMode;
+  clearHolidayMessage();
+
+  if (useRange) {
+    if (!lastClickedDate) {
+      pendingSelection.add(dateStr);
+      lastClickedDate = dateStr;
+      setHolidayMessage(`Range start ${formatShortDate(dateStr)}. Choose the end date.`, "warn");
+    } else {
+      const start = lastClickedDate <= dateStr ? lastClickedDate : dateStr;
+      const end = lastClickedDate <= dateStr ? dateStr : lastClickedDate;
+      const rangeDates = enumerateDateRange(start, end);
+      rangeDates.forEach((d) => pendingSelection.add(d));
+      lastClickedDate = dateStr;
+      setHolidayMessage(
+        `Selected ${rangeDates.length} day${rangeDates.length === 1 ? "" : "s"} from ${formatShortDate(start)} to ${formatShortDate(end)}.`,
+        "warn"
+      );
+    }
+  } else {
+    if (pendingSelection.has(dateStr)) {
+      pendingSelection.delete(dateStr);
+    } else {
+      pendingSelection.add(dateStr);
+    }
+    lastClickedDate = dateStr;
+  }
+
+  focusedDate = dateStr;
+  renderAllHolidayViews();
+  focusDay(dateStr);
+}
+
+function handleCalendarKeydown(event) {
+  const target = event.target.closest(".holiday-day");
+  if (!target) return;
+  const dateStr = target.dataset.date;
+  if (!dateStr) return;
+
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    handleDayClick(dateStr, event);
     return;
   }
-  if (holidays.includes(dateStr)) {
-    holidayError.textContent = "This date is already in the list.";
+
+  let delta = 0;
+  if (event.key === "ArrowLeft") delta = -1;
+  else if (event.key === "ArrowRight") delta = 1;
+  else if (event.key === "ArrowUp") delta = -7;
+  else if (event.key === "ArrowDown") delta = 7;
+  else return;
+
+  event.preventDefault();
+  const nextDate = addDaysToDateString(dateStr, delta);
+  if (!nextDate || !isValidDateString(nextDate)) return;
+
+  const [nextYear, nextMonth] = nextDate.split("-").map(Number);
+  focusedDate = nextDate;
+  if (nextYear !== viewYear || nextMonth - 1 !== viewMonth) {
+    viewYear = nextYear;
+    viewMonth = nextMonth - 1;
+    ensureYearOption(viewYear);
+  }
+  renderCalendar();
+  focusDay(nextDate);
+}
+
+function updateSelectionSummary() {
+  const count = pendingSelection.size;
+  addSelectedButton.disabled = count === 0;
+  clearSelectionButton.disabled = count === 0;
+
+  if (count === 0) {
+    selectionSummary.textContent = "No days selected.";
     return;
   }
-  // Validate date format
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    holidayError.textContent = "Invalid date format.";
+
+  const selected = [...pendingSelection].sort();
+  const today = todayDateString();
+  const pastCount = selected.filter((d) => d < today).length;
+  let text = `${count} day${count === 1 ? "" : "s"} selected`;
+  if (pastCount > 0) {
+    text += `, including ${pastCount} past date${pastCount === 1 ? "" : "s"}. Past attendance reports will not be recalculated.`;
+  } else {
+    text += ".";
+  }
+  selectionSummary.textContent = text;
+}
+
+function addSelectedHolidays() {
+  const selected = [...pendingSelection].sort();
+  if (selected.length === 0) {
+    setHolidayMessage("Select at least one day.");
     return;
   }
-  holidays.push(dateStr);
-  holidays.sort();
-  renderHolidays();
-  holidayInput.value = "";
-  holidayError.textContent = "";
+
+  const name = normalizeHolidayName(holidayNameInput.value);
+  const today = todayDateString();
+  const result = mergeHolidayDates(holidays, selected, 100);
+
+  if (result.added.length === 0) {
+    const parts = [];
+    if (result.duplicates.length) parts.push(`${result.duplicates.length} duplicate date${result.duplicates.length === 1 ? "" : "s"} ignored.`);
+    if (result.overflow.length) parts.push(`${result.overflow.length} date${result.overflow.length === 1 ? "" : "s"} skipped because the 100-holiday limit was reached.`);
+    if (result.invalid.length) parts.push(`${result.invalid.length} invalid date${result.invalid.length === 1 ? "" : "s"} ignored.`);
+    setHolidayMessage(parts.length ? parts.join(" ") : "No holidays were added.");
+    return;
+  }
+
+  holidays = result.holidays;
+  result.added.forEach((dateStr) => {
+    if (name) {
+      holidayNames[dateStr] = name;
+    } else {
+      delete holidayNames[dateStr];
+    }
+    logHoliday(dateStr, "added");
+  });
+  holidayNames = sanitizeHolidayNames(holidayNames, holidays);
+
+  pendingSelection.clear();
+  lastClickedDate = null;
+  holidayNameInput.value = "";
+  renderAllHolidayViews();
+
+  const parts = [`Added ${result.added.length} holiday${result.added.length === 1 ? "" : "s"}.`];
+  if (result.duplicates.length) parts.push(`${result.duplicates.length} duplicate date${result.duplicates.length === 1 ? "" : "s"} ignored.`);
+  if (result.overflow.length) parts.push(`${result.overflow.length} date${result.overflow.length === 1 ? "" : "s"} skipped because the 100-holiday limit was reached.`);
+  if (result.invalid.length) parts.push(`${result.invalid.length} invalid date${result.invalid.length === 1 ? "" : "s"} ignored.`);
+  if (selected.some((d) => d < today)) {
+    parts.push("Past dates were included; past attendance reports will not be recalculated.");
+  }
+  const hasWarning = result.duplicates.length > 0 || result.overflow.length > 0 || result.invalid.length > 0 || selected.some((d) => d < today);
+  setHolidayMessage(parts.join(" "), hasWarning ? "warn" : "success");
 }
 
 function removeHoliday(dateStr) {
-  holidays = holidays.filter(d => d !== dateStr);
-  renderHolidays();
+  const name = holidayNames[dateStr] || "";
+  const isPast = dateStr < todayDateString();
+  let message = `Remove ${formatDateDisplay(dateStr)}${name ? ` (${name})` : ""}?`;
+  if (isPast) {
+    message += "\n\nThis is a past date. Past attendance reports will not be recalculated.";
+  }
+  if (typeof window.confirm === "function" && !window.confirm(message)) return;
+
+  holidays = holidays.filter((d) => d !== dateStr);
+  delete holidayNames[dateStr];
+  pendingSelection.delete(dateStr);
+  if (lastClickedDate === dateStr) lastClickedDate = null;
+  logHoliday(dateStr, "removed");
+  renderAllHolidayViews();
+  setHolidayMessage(`Removed ${formatDateDisplay(dateStr)}.`, "success");
 }
 
-addHolidayButton.addEventListener("click", addHoliday);
+function logHoliday(dateStr, action) {
+  const staff = currentStaff || getCurrentStaff() || {};
+  holidayLog.push({
+    date: dateStr,
+    action,
+    by: staff.uid || "unknown",
+    at: new Date().toISOString()
+  });
+  holidayLog = capHolidayLog(holidayLog);
+}
 
-holidayInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    addHoliday();
+function generatePresetPreview() {
+  const year = Number(presetYearInput.value);
+  if (!Number.isInteger(year) || year < 1900 || year > 2200) {
+    setHolidayMessage("Enter a valid preset year between 1900 and 2200.");
+    return;
   }
-});
+
+  presetPreview = FIXED_PH_HOLIDAYS.map((holiday) => ({
+    date: formatDateString(year, holiday.month, holiday.day),
+    name: holiday.name
+  }));
+  presetGenerateButton.textContent = `Preview common fixed-date PH holidays for ${year}`;
+  renderPresetPreview();
+  presetPreviewPanel.hidden = false;
+  setHolidayMessage(`Preview ready for ${year}. Edit the rows, then confirm to add them.`, "warn");
+}
+
+function renderPresetPreview() {
+  presetPreviewList.replaceChildren();
+  presetAddPreviewButton.disabled = presetPreview.length === 0;
+
+  if (presetPreview.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "holiday-empty";
+    empty.textContent = "No dates left in the preview.";
+    presetPreviewList.appendChild(empty);
+    return;
+  }
+
+  presetPreview.forEach((item, index) => {
+    const row = document.createElement("div");
+    row.className = "holiday-preset-row";
+
+    const dateInput = document.createElement("input");
+    dateInput.type = "date";
+    dateInput.value = item.date;
+    dateInput.setAttribute("aria-label", `Preview holiday date ${index + 1}`);
+    dateInput.addEventListener("input", () => {
+      presetPreview[index].date = dateInput.value;
+    });
+
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.maxLength = 60;
+    nameInput.value = item.name;
+    nameInput.setAttribute("aria-label", `Preview holiday name ${index + 1}`);
+    nameInput.addEventListener("input", () => {
+      presetPreview[index].name = nameInput.value;
+    });
+
+    const removeButton = document.createElement("button");
+    removeButton.type = "button";
+    removeButton.className = "holiday-chip__remove";
+    removeButton.textContent = "×";
+    removeButton.setAttribute("aria-label", `Remove preview row ${index + 1}`);
+    removeButton.addEventListener("click", () => {
+      presetPreview.splice(index, 1);
+      renderPresetPreview();
+    });
+
+    row.appendChild(dateInput);
+    row.appendChild(nameInput);
+    row.appendChild(removeButton);
+    presetPreviewList.appendChild(row);
+  });
+}
+
+function applyPresetPreview() {
+  if (presetPreview.length === 0) {
+    setHolidayMessage("No previewed dates to add.");
+    return;
+  }
+
+  const entries = [];
+  const invalid = [];
+  presetPreview.forEach((item) => {
+    if (!isValidDateString(item.date)) {
+      invalid.push(item.date);
+      return;
+    }
+    entries.push({ date: item.date, name: normalizeHolidayName(item.name) });
+  });
+
+  if (entries.length === 0) {
+    setHolidayMessage("The preview has no valid dates to add.");
+    return;
+  }
+
+  const dates = entries.map((entry) => entry.date);
+  const nameByDate = new Map(entries.map((entry) => [entry.date, entry.name]));
+  const today = todayDateString();
+  const result = mergeHolidayDates(holidays, dates, 100);
+
+  if (result.added.length === 0) {
+    const parts = [];
+    if (result.duplicates.length) parts.push(`${result.duplicates.length} duplicate date${result.duplicates.length === 1 ? "" : "s"} ignored.`);
+    if (result.overflow.length) parts.push(`${result.overflow.length} date${result.overflow.length === 1 ? "" : "s"} skipped because the 100-holiday limit was reached.`);
+    if (invalid.length) parts.push(`${invalid.length} invalid preview date${invalid.length === 1 ? "" : "s"} ignored.`);
+    setHolidayMessage(parts.length ? parts.join(" ") : "No holidays were added.");
+    return;
+  }
+
+  holidays = result.holidays;
+  result.added.forEach((dateStr) => {
+    const name = nameByDate.get(dateStr) || "";
+    if (name) {
+      holidayNames[dateStr] = name;
+    } else {
+      delete holidayNames[dateStr];
+    }
+    logHoliday(dateStr, "added");
+  });
+  holidayNames = sanitizeHolidayNames(holidayNames, holidays);
+  renderAllHolidayViews();
+
+  const parts = [`Added ${result.added.length} previewed holiday${result.added.length === 1 ? "" : "s"}.`];
+  if (result.duplicates.length) parts.push(`${result.duplicates.length} duplicate date${result.duplicates.length === 1 ? "" : "s"} ignored.`);
+  if (result.overflow.length) parts.push(`${result.overflow.length} date${result.overflow.length === 1 ? "" : "s"} skipped because the 100-holiday limit was reached.`);
+  if (invalid.length) parts.push(`${invalid.length} invalid preview date${invalid.length === 1 ? "" : "s"} ignored.`);
+  if (dates.some((d) => d < today)) {
+    parts.push("Past dates were included; past attendance reports will not be recalculated.");
+  }
+  const hasWarning = result.duplicates.length > 0 || result.overflow.length > 0 || invalid.length > 0 || dates.some((d) => d < today);
+  setHolidayMessage(parts.join(" "), hasWarning ? "warn" : "success");
+}
+
+function setupHolidayEventListeners() {
+  if (!calendarGrid) return;
+
+  populateYearSelect(viewYear);
+  presetYearInput.value = String(viewYear);
+  calendarGrid.addEventListener("keydown", handleCalendarKeydown);
+
+  prevMonthButton.addEventListener("click", () => changeMonth(-1));
+  nextMonthButton.addEventListener("click", () => changeMonth(1));
+
+  yearSelect.addEventListener("change", () => {
+    const selectedYear = Number(yearSelect.value);
+    if (!Number.isInteger(selectedYear)) return;
+    viewYear = selectedYear;
+    focusedDate = formatDateString(viewYear, viewMonth + 1, 1);
+    renderCalendar();
+  });
+
+  rangeToggleButton.addEventListener("click", () => {
+    rangeMode = !rangeMode;
+    rangeToggleButton.setAttribute("aria-pressed", String(rangeMode));
+    lastClickedDate = null;
+    if (rangeMode) {
+      calendarHint.textContent = "Range mode on: click a start date, then an end date. Click Range again to return to single-day selection.";
+    } else {
+      calendarHint.textContent = "Click a day to select it. Shift-click or turn on Range to select a span. Use arrow keys and Enter/Space in the calendar.";
+    }
+    renderCalendar();
+  });
+
+  presetsButton.addEventListener("click", () => {
+    const willOpen = presetsPanel.hidden;
+    presetsPanel.hidden = !willOpen;
+    presetsButton.setAttribute("aria-expanded", String(willOpen));
+    if (willOpen) {
+      presetYearInput.value = String(viewYear);
+      generatePresetPreview();
+    }
+  });
+
+  presetGenerateButton.addEventListener("click", generatePresetPreview);
+  presetAddPreviewButton.addEventListener("click", applyPresetPreview);
+  presetCancelButton.addEventListener("click", () => {
+    presetPreview = [];
+    presetPreviewList.replaceChildren();
+    presetPreviewPanel.hidden = true;
+    presetsPanel.hidden = true;
+    presetsButton.setAttribute("aria-expanded", "false");
+    clearHolidayMessage();
+  });
+
+  addSelectedButton.addEventListener("click", addSelectedHolidays);
+  clearSelectionButton.addEventListener("click", () => {
+    pendingSelection.clear();
+    lastClickedDate = null;
+    clearHolidayMessage();
+    renderAllHolidayViews();
+  });
+
+  holidayNameInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addSelectedHolidays();
+    }
+  });
+}
 
 function validateForm() {
   clearFieldErrors();
   daysError.textContent = "";
   holidayError.textContent = "";
+  holidayError.style.color = "";
   let valid = true;
 
   const start = document.querySelector("#school-year-start").value;
@@ -297,6 +895,8 @@ form.addEventListener("submit", async (event) => {
   try {
     const settingsRef = doc(db, "settings", "school");
     const staff = getCurrentStaff();
+    holidayNames = sanitizeHolidayNames(holidayNames, holidays);
+    holidayLog = capHolidayLog(holidayLog);
     await setDoc(settingsRef, {
       schoolYearStart: document.querySelector("#school-year-start").value || null,
       schoolYearEnd: document.querySelector("#school-year-end").value || null,
@@ -304,6 +904,8 @@ form.addEventListener("submit", async (event) => {
       lateAfter: document.querySelector("#late-after").value || "08:00",
       absentAfter: document.querySelector("#absent-after").value || "10:00",
       holidays,
+      holidayNames,
+      holidayLog,
       updatedAt: serverTimestamp(),
       updatedBy: staff.uid
     });
