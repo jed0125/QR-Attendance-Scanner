@@ -96,6 +96,16 @@ const scriptProps = {
   SCHOOL_NAME: 'Property School'
 };
 
+const TEST_SERVICE_ACCOUNT = JSON.stringify({
+  type: 'service_account',
+  project_id: 'test-project',
+  private_key: '-----BEGIN PRIVATE KEY-----\nFAKE-TEST-KEY\n-----END PRIVATE KEY-----\n',
+  client_email: 'push-worker@test-project.iam.gserviceaccount.com',
+  token_uri: 'https://oauth2.googleapis.com/token'
+});
+const OAUTH_TOKEN = 'ya29.test-access-token';
+const cacheStore = new Map();
+
 const state = {
   docs: {
     staff: new Map(),
@@ -103,22 +113,50 @@ const state = {
     students: new Map(),
     attendance: new Map(),
     notifications: new Map(),
-    parents: new Map()
+    parents: new Map(),
+    devices: new Map()
   },
   commits: [],
+  commitAuths: [],
   mails: [],
   quota: 100,
   mailError: null,
-  fetchCalls: []
+  fetchCalls: [],
+  oauthCalls: [],
+  fcmCalls: [],
+  fcmResponder: null,
+  deviceListCalls: [],
+  deviceDeleteCalls: [],
+  queries: [],
+  sleeps: [],
+  rsaCalls: [],
+  cachePuts: [],
+  events: [],
+  propWrites: [],
+  triggers: []
 };
 
 function resetState() {
   Object.keys(state.docs).forEach((collection) => state.docs[collection].clear());
   state.commits = [];
+  state.commitAuths = [];
   state.mails = [];
   state.quota = 100;
   state.mailError = null;
   state.fetchCalls = [];
+  state.oauthCalls = [];
+  state.fcmCalls = [];
+  state.fcmResponder = null;
+  state.deviceListCalls = [];
+  state.deviceDeleteCalls = [];
+  state.queries = [];
+  state.sleeps = [];
+  state.rsaCalls = [];
+  state.cachePuts = [];
+  state.events = [];
+  state.propWrites = [];
+  state.triggers = [];
+  cacheStore.clear();
   Object.keys(scriptProps).forEach((k) => {
     if (k !== 'FIREBASE_API_KEY' && k !== 'FIREBASE_PROJECT_ID' && k !== 'SENDER_NAME' && k !== 'SCHOOL_NAME') {
       delete scriptProps[k];
@@ -194,6 +232,25 @@ function seedNotification(id, jsData) {
   seedDoc('notifications', id, jsData);
 }
 
+function seedDevice(uid, deviceId, token) {
+  state.docs.devices.set(uid + '/' + deviceId, {
+    name: 'projects/test-project/databases/(default)/documents/parents/' + uid + '/devices/' + deviceId,
+    fields: fieldsFromJs({ token: token, createdAt: new Date(), lastSeen: new Date() })
+  });
+}
+
+function enablePush() {
+  scriptProps.FCM_SERVICE_ACCOUNT = TEST_SERVICE_ACCOUNT;
+}
+
+function fcmError(httpCode, status, errorCode) {
+  const error = { code: httpCode, status: status, message: status };
+  if (errorCode) {
+    error.details = [{ errorCode: errorCode }];
+  }
+  return { code: httpCode, body: { error: error } };
+}
+
 function makeResponse(code, text) {
   return {
     getResponseCode: () => code,
@@ -255,6 +312,13 @@ const sandbox = {
           return scriptProps[key];
         }
         return null;
+      },
+      setProperty: (key, value) => {
+        scriptProps[key] = value;
+        state.propWrites.push({ key: key, value: value });
+      },
+      deleteProperty: (key) => {
+        delete scriptProps[key];
       }
     })
   },
@@ -262,6 +326,7 @@ const sandbox = {
     getRemainingDailyQuota: () => state.quota,
     sendEmail: (options) => {
       if (state.mailError) throw new Error(state.mailError);
+      state.events.push('mail');
       state.mails.push(options);
     }
   },
@@ -271,25 +336,99 @@ const sandbox = {
       if (url.indexOf('identitytoolkit.googleapis.com') !== -1) {
         return makeResponse(200, { users: [{ localId: 'staff-1' }] });
       }
+      if (url.indexOf('oauth2.googleapis.com/token') !== -1) {
+        state.oauthCalls.push({ url: url, options: options });
+        if (state.oauthStatusCode && state.oauthStatusCode !== 200) {
+          return makeResponse(state.oauthStatusCode, { error: 'oauth_failed' });
+        }
+        return makeResponse(200, {
+          access_token: OAUTH_TOKEN,
+          expires_in: 3600,
+          token_type: 'Bearer'
+        });
+      }
+      if (url.indexOf('fcm.googleapis.com/v1/projects/') !== -1) {
+        let body = {};
+        try { body = JSON.parse(options.payload); } catch (e) { body = {}; }
+        const callIndex = state.fcmCalls.length;
+        state.fcmCalls.push({ url: url, options: options, body: body });
+        state.events.push('fcm');
+        let response = state.fcmResponder
+          ? state.fcmResponder(body, callIndex, state.fcmCalls)
+          : null;
+        if (!response) {
+          response = { code: 200, body: { name: 'projects/test-project/messages/' + callIndex } };
+        }
+        return makeResponse(response.code, response.body);
+      }
       if (url.indexOf(':runQuery') !== -1) {
         let body = {};
         try { body = JSON.parse(options.payload); } catch (e) { body = {}; }
-        const filter = body.structuredQuery && body.structuredQuery.where &&
-          body.structuredQuery.where.fieldFilter;
-        const wanted = filter && filter.value ? filter.value.stringValue : null;
-        const results = [];
-        state.docs.parents.forEach((doc) => {
-          const email = doc.fields && doc.fields.email && doc.fields.email.stringValue;
-          if (email === wanted) results.push({ document: doc });
+        const structured = body.structuredQuery || {};
+        const from = structured.from && structured.from[0] ? structured.from[0].collectionId : '';
+        const filter = structured.where && structured.where.fieldFilter;
+        state.queries.push({
+          collectionId: from,
+          filter: filter || null,
+          auth: options.headers && options.headers.Authorization
         });
-        return makeResponse(200, results);
+        const collectionMap = state.docs[from];
+        const results = [];
+        if (collectionMap) {
+          collectionMap.forEach((doc) => {
+            let matches = true;
+            if (filter && filter.field && filter.value) {
+              const field = doc.fields && doc.fields[filter.field.fieldPath];
+              const value = filter.value;
+              if (value.stringValue !== undefined) {
+                matches = !!field && field.stringValue === value.stringValue;
+              } else if (value.booleanValue !== undefined) {
+                matches = !!field && field.booleanValue === value.booleanValue;
+              } else if (value.integerValue !== undefined) {
+                matches = !!field && String(field.integerValue) === String(value.integerValue);
+              } else if (value.nullValue !== undefined) {
+                matches = !field || field.nullValue !== undefined;
+              } else {
+                matches = false;
+              }
+            }
+            if (matches) results.push({ document: doc });
+          });
+        }
+        const limited = typeof structured.limit === 'number'
+          ? results.slice(0, structured.limit)
+          : results;
+        return makeResponse(200, limited);
       }
       if (url.indexOf(':commit') !== -1) {
         let body = {};
         try { body = JSON.parse(options.payload); } catch (e) { body = {}; }
         const write = body.writes && body.writes[0];
+        state.commitAuths.push(options.headers && options.headers.Authorization);
         const res = handleCommitWrite(write);
         return makeResponse(res.statusCode, res.text);
+      }
+      // Parent devices list/delete (nested collection under parents/{uid}/devices).
+      const deviceMatch = url.match(/\/documents\/parents\/([^/]+)\/devices(?:\/([^/?]+))?(?:\?|$)/);
+      if (deviceMatch) {
+        const uid = decodeURIComponent(deviceMatch[1]);
+        const deviceId = deviceMatch[2] ? decodeURIComponent(deviceMatch[2]) : null;
+        const auth = options.headers && options.headers.Authorization;
+        if (options.method === 'delete' && deviceId) {
+          state.deviceDeleteCalls.push({ uid: uid, deviceId: deviceId, auth: auth });
+          const key = uid + '/' + deviceId;
+          if (state.docs.devices.has(key)) {
+            state.docs.devices.delete(key);
+            return makeResponse(200, {});
+          }
+          return makeResponse(404, { error: { code: 404, message: 'NOT_FOUND' } });
+        }
+        state.deviceListCalls.push({ uid: uid, auth: auth });
+        const documents = [];
+        state.docs.devices.forEach((doc, key) => {
+          if (key.indexOf(uid + '/') === 0) documents.push(doc);
+        });
+        return makeResponse(200, { documents: documents });
       }
       // GET document
       const marker = '/documents/';
@@ -306,6 +445,42 @@ const sandbox = {
         return makeResponse(404, { error: { code: 404, message: 'NOT_FOUND' } });
       }
       return makeResponse(404, { error: { code: 404, message: 'not found' } });
+    }
+  },
+  CacheService: {
+    getScriptCache: () => ({
+      get: (key) => (cacheStore.has(key) ? cacheStore.get(key) : null),
+      put: (key, value, ttl) => {
+        cacheStore.set(key, value);
+        state.cachePuts.push({ key: key, value: value, ttl: ttl });
+      }
+    })
+  },
+  ScriptApp: {
+    getProjectTriggers: () => state.triggers.slice(),
+    deleteTrigger: (trigger) => {
+      const idx = state.triggers.indexOf(trigger);
+      if (idx !== -1) state.triggers.splice(idx, 1);
+    },
+    newTrigger: (handler) => {
+      const builder = {
+        minutes: null,
+        timeBased: () => builder,
+        everyMinutes: (minutes) => {
+          builder.minutes = minutes;
+          return builder;
+        },
+        create: () => {
+          const trigger = {
+            handler: handler,
+            minutes: builder.minutes,
+            getHandlerFunction: () => handler
+          };
+          state.triggers.push(trigger);
+          return trigger;
+        }
+      };
+      return builder;
     }
   },
   ContentService: {
@@ -329,7 +504,19 @@ const sandbox = {
       }
       return d.toISOString();
     },
-    sleep: () => {}
+    sleep: (ms) => {
+      state.sleeps.push(ms);
+    },
+    newBlob: (value) => ({
+      getBytes: () => Array.from(Buffer.from(String(value), 'utf8'))
+    }),
+    base64EncodeWebSafe: (bytes) => Buffer.from(bytes).toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_'),
+    computeRsaSha256Signature: (value, key) => {
+      state.rsaCalls.push({ value: value, key: key });
+      return [1, 2, 3, 4];
+    }
   },
   console: console
 };
@@ -361,8 +548,19 @@ function getChannelsEmail(doc) {
     doc.fields.channels.mapValue.fields.email.stringValue;
 }
 
+function getChannelsPush(doc) {
+  return doc && doc.fields && doc.fields.channels && doc.fields.channels.mapValue &&
+    doc.fields.channels.mapValue.fields.push &&
+    doc.fields.channels.mapValue.fields.push.stringValue;
+}
+
 function getString(doc, field) {
   return doc && doc.fields && doc.fields[field] && doc.fields[field].stringValue;
+}
+
+function getInteger(doc, field) {
+  const raw = doc && doc.fields && doc.fields[field] && doc.fields[field].integerValue;
+  return raw === undefined ? null : parseInt(raw, 10);
 }
 
 // --- 1. escapeHtml (existing behavior) ---
@@ -701,7 +899,366 @@ const retryClaimAfterFailure = state.commits[failureCommits];
 check(retryClaimAfterFailure.update.fields.attempts.integerValue === '2', 'retry after failure increments attempts');
 check(retryClaimAfterFailure.update.fields.channels.mapValue.fields.email.stringValue === 'retrying', 'retry after failure mirrors retrying');
 
-// --- 12. Helper behavior exposed for tests ---
+// --- 12. Push notifications (FCM HTTP v1) ---
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedDoc('students', 'stu-1', {
+  id: 'stu-1',
+  studentName: 'Ana Santos',
+  guardianName: 'Parent One',
+  guardianEmail: 'parent@example.com',
+  guardianPhone: '639170000001',
+  gradeSection: 'Grade 7',
+  lrn: '987654321098',
+  approved: true,
+  approvedAt: manilaDate(19900, 8, 0),
+  status: 'active',
+  consent: true,
+  createdAt: manilaDate(19900, 8, 0)
+});
+seedAttendance('stu-1_time_in_20000', { studentName: 'Ana Santos' });
+result = callWorker(basePayload('stu-1_time_in_20000', {
+  notificationId: 'stu-1_20000_arrival',
+  eventType: 'arrival',
+  studentId: 'stu-1',
+  logDay: 20000
+}));
+check(result.ok === true && result.status === 'sent', 'push success: worker returns sent', JSON.stringify(result));
+check(state.mails.length === 1, 'push success: email still sent');
+check(state.fcmCalls.length === 1, 'push success: one FCM message sent');
+const fcmMessage = state.fcmCalls[0].body.message;
+check(fcmMessage.token === 'fcm-token-1', 'push success: sent to parent device token');
+check(fcmMessage.notification.title === 'Arrived at school', 'push success: notification title matches event');
+check(fcmMessage.notification.body === 'Ana arrived at school', 'push success: body uses first name and event');
+check(!fcmMessage.notification.body.includes('Santos') && !fcmMessage.notification.body.includes('987654321098'), 'push success: payload has no surname or LRN');
+check(Object.keys(fcmMessage.data).sort().join(',') === 'notificationId,studentId,type', 'push success: data has only type/studentId/notificationId');
+check(fcmMessage.data.type === 'arrival' && fcmMessage.data.studentId === 'stu-1' && fcmMessage.data.notificationId === 'stu-1_20000_arrival', 'push success: data values match event');
+check(state.fcmCalls[0].options.headers.Authorization === 'Bearer ' + OAUTH_TOKEN, 'push success: FCM uses OAuth bearer token');
+check(state.deviceListCalls.length === 1 && state.deviceListCalls[0].uid === 'parent-1', 'push success: reads parent devices');
+check(state.deviceListCalls[0].auth === 'Bearer ' + OAUTH_TOKEN, 'push success: device list uses service account token');
+check(state.oauthCalls.length === 1, 'push success: OAuth token fetched once');
+const oauthPayload = decodeURIComponent(state.oauthCalls[0].options.payload);
+const oauthAssertion = oauthPayload.split('&assertion=')[1] || '';
+const oauthClaims = JSON.parse(Buffer.from(oauthAssertion.split('.')[1], 'base64url').toString('utf8'));
+const oauthHeader = JSON.parse(Buffer.from(oauthAssertion.split('.')[0], 'base64url').toString('utf8'));
+check(oauthClaims.scope === 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore', 'push success: OAuth scopes include messaging and datastore');
+check(oauthHeader.alg === 'RS256' && oauthClaims.iss === 'push-worker@test-project.iam.gserviceaccount.com', 'push success: OAuth assertion is RS256 for service account');
+check(state.rsaCalls.length === 1, 'push success: RS256 assertion signed');
+check(state.cachePuts.length === 1 && state.cachePuts[0].value === OAUTH_TOKEN && state.cachePuts[0].ttl === 3000, 'push success: OAuth token cached for ~50 minutes');
+const pushSuccessDoc = notificationDoc('stu-1_20000_arrival');
+check(getChannelsPush(pushSuccessDoc) === 'sent', 'push success: channels.push sent');
+check(getInteger(pushSuccessDoc, 'pushAttempts') === 1, 'push success: pushAttempts 1');
+check(!pushSuccessDoc.fields.pushLastError, 'push success: no pushLastError');
+sandbox.getServiceAccountAccessToken();
+check(state.oauthCalls.length === 1, 'push success: cached OAuth token reused');
+
+// Dry-run sends no push and marks push skipped.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+scriptProps.EMAIL_DRY_RUN = 'true';
+seedAttendance('stu-1_time_in_20000');
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === true && result.status === 'skipped', 'push dry-run: returns skipped');
+check(state.mails.length === 0 && state.fcmCalls.length === 0 && state.oauthCalls.length === 0, 'push dry-run: sends no email or push');
+check(getChannelsPush(notificationDoc('stu-1_20000_arrival')) === 'skipped', 'push dry-run: channels.push skipped');
+check(getChannelsEmail(notificationDoc('stu-1_20000_arrival')) === 'skipped', 'push dry-run: channels.email skipped');
+check(getInteger(notificationDoc('stu-1_20000_arrival'), 'pushAttempts') === 0, 'push dry-run: pushAttempts 0');
+
+// Push pref off skips push but still sends email.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedDoc('parents', 'parent-1', {
+  email: 'parent@example.com',
+  prefs: { email: true, push: false, arrival: true, departure: true, late: true, absent: true, earlyDeparture: true }
+});
+seedAttendance('stu-1_time_in_20000');
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === true && result.status === 'sent' && state.mails.length === 1, 'push pref off: email still sent');
+check(state.fcmCalls.length === 0, 'push pref off: sends no FCM message');
+check(getChannelsPush(notificationDoc('stu-1_20000_arrival')) === 'skipped', 'push pref off: channels.push skipped');
+check(getChannelsEmail(notificationDoc('stu-1_20000_arrival')) === 'sent', 'push pref off: channels.email sent');
+
+// Email quota errors do not block or fail push.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+state.quota = 0;
+seedAttendance('stu-1_time_in_20000');
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === false && result.error === 'quota', 'push with zero quota: legacy quota response kept');
+check(state.mails.length === 0, 'push with zero quota: no email sent');
+check(state.fcmCalls.length === 1, 'push with zero quota: push still attempted');
+const quotaPushDoc = notificationDoc('stu-1_20000_arrival');
+check(getStatus(quotaPushDoc) === 'failed' && getChannelsEmail(quotaPushDoc) === 'failed', 'push with zero quota: email failed');
+check(getChannelsPush(quotaPushDoc) === 'sent', 'push with zero quota: push sent independently');
+
+// Transient FCM errors retry with exponential backoff and can succeed.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedAttendance('stu-1_time_in_20000');
+state.fcmResponder = (body, idx) => (idx < 2 ? fcmError(503, 'UNAVAILABLE', 'UNAVAILABLE') : null);
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === true && result.status === 'sent', 'push transient retry: worker returns sent', JSON.stringify(result));
+check(state.fcmCalls.length === 3, 'push transient retry: succeeds on third attempt');
+check(state.sleeps.join(',') === '500,1000', 'push transient retry: backoff delays 500ms then 1000ms', state.sleeps.join(','));
+check(getChannelsPush(notificationDoc('stu-1_20000_arrival')) === 'sent', 'push transient retry: channels.push sent');
+check(getInteger(notificationDoc('stu-1_20000_arrival'), 'pushAttempts') === 3, 'push transient retry: pushAttempts 3');
+
+// Exhausted transient errors stop at 5 attempts and do not block email.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedAttendance('stu-1_time_in_20000');
+state.fcmResponder = () => fcmError(503, 'UNAVAILABLE', 'UNAVAILABLE');
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === true && result.status === 'sent' && state.mails.length === 1, 'push failure: email still sent');
+check(state.fcmCalls.length === 5, 'push failure: retries up to 5 attempts');
+check(state.sleeps.join(',') === '500,1000,2000,4000', 'push failure: exponential backoff up to 5 attempts', state.sleeps.join(','));
+const exhaustedDoc = notificationDoc('stu-1_20000_arrival');
+check(getChannelsPush(exhaustedDoc) === 'failed', 'push failure: channels.push failed');
+check(getInteger(exhaustedDoc, 'pushAttempts') === 5, 'push failure: pushAttempts 5');
+check(getString(exhaustedDoc, 'pushLastError') === 'UNAVAILABLE', 'push failure: pushLastError recorded');
+
+// Permanent errors delete dead devices and do not retry.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-bad', 'token-bad');
+seedDevice('parent-1', 'device-invalid', 'token-invalid');
+seedAttendance('stu-1_time_in_20000');
+state.fcmResponder = (body) => (
+  body.message.token === 'token-bad'
+    ? fcmError(404, 'NOT_FOUND', 'UNREGISTERED')
+    : fcmError(400, 'INVALID_ARGUMENT', 'INVALID_ARGUMENT')
+);
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(state.mails.length === 1, 'push permanent error: email still sent');
+check(state.fcmCalls.length === 2, 'push permanent error: one try per token, no retries');
+check(state.sleeps.length === 0, 'push permanent error: no backoff sleeps');
+check(state.deviceDeleteCalls.length === 2, 'push permanent error: dead devices deleted');
+check(state.deviceDeleteCalls.every((c) => c.auth === 'Bearer ' + OAUTH_TOKEN), 'push permanent error: deletion uses service account token');
+check(state.docs.devices.size === 0, 'push permanent error: dead device docs removed');
+const permanentDoc = notificationDoc('stu-1_20000_arrival');
+check(getChannelsPush(permanentDoc) === 'failed', 'push permanent error: channels.push failed');
+check(getInteger(permanentDoc, 'pushAttempts') === 1, 'push permanent error: pushAttempts 1');
+check(getString(permanentDoc, 'pushLastError') === 'INVALID_ARGUMENT', 'push permanent error: pushLastError recorded');
+
+// Push already sent is never sent again when email retries.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+state.mailError = 'smtp down';
+seedAttendance('stu-1_time_in_20000');
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === false && result.status === 'failed', 'push sent + email fail: returns failed email status');
+check(state.fcmCalls.length === 1 && state.mails.length === 0, 'push sent + email fail: push delivered first time');
+const emailRetryDoc = notificationDoc('stu-1_20000_arrival');
+check(getChannelsPush(emailRetryDoc) === 'sent' && getChannelsEmail(emailRetryDoc) === 'failed', 'push sent + email fail: channel states independent');
+check(getInteger(emailRetryDoc, 'pushAttempts') === 1, 'push sent + email fail: pushAttempts 1');
+state.mailError = null;
+result = callWorker(basePayload('stu-1_time_in_20000'));
+check(result.ok === true && result.status === 'sent' && state.mails.length === 1, 'email retry after push sent: email retried and sent');
+check(state.fcmCalls.length === 1, 'email retry after push sent: push not sent again');
+const retriedEmailDoc = notificationDoc('stu-1_20000_arrival');
+check(getStatus(retriedEmailDoc) === 'sent' && getChannelsEmail(retriedEmailDoc) === 'sent', 'email retry after push sent: email sent');
+check(getChannelsPush(retriedEmailDoc) === 'sent', 'email retry after push sent: push stays sent');
+check(getInteger(retriedEmailDoc, 'attempts') === 2, 'email retry after push sent: email attempts incremented');
+
+// --- 13. Absent trigger and retry pass ---
+const ABSENT_NOW = manilaDate(LOG_DAY, 10, 30).getTime();
+function settingsGetCount() {
+  return state.fetchCalls.filter((c) =>
+    c.url.indexOf('/documents/settings/school') !== -1 &&
+    (!c.options || !c.options.method || c.options.method === 'get')
+  ).length;
+}
+
+// Before absentAfter exits after only settings read.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+result = sandbox.processAbsentNotifications(manilaDate(LOG_DAY, 9, 30).getTime());
+check(result.ok === true && result.status === 'skipped' && result.reason === 'before_absent_after', 'absent before cutoff: skipped', JSON.stringify(result));
+check(settingsGetCount() === 1 && state.queries.length === 0, 'absent before cutoff: reads only settings');
+check(state.commits.length === 0 && state.mails.length === 0 && state.fcmCalls.length === 0, 'absent before cutoff: no sends or writes');
+check(!scriptProps.ABSENT_DONE_LOGDAY, 'absent before cutoff: done property not set');
+
+// No-class day exits after only settings read.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+result = sandbox.processAbsentNotifications(manilaDate(SATURDAY, 10, 30).getTime());
+check(result.ok === true && result.status === 'skipped' && result.reason === 'no_class', 'absent no-class day: skipped', JSON.stringify(result));
+check(settingsGetCount() === 1 && state.queries.length === 0, 'absent no-class day: reads only settings');
+check(state.commits.length === 0 && state.mails.length === 0 && state.fcmCalls.length === 0, 'absent no-class day: no sends or writes');
+
+// Done property exits after only settings read.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+scriptProps.ABSENT_DONE_LOGDAY = String(LOG_DAY);
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.ok === true && result.status === 'skipped' && result.reason === 'already_done', 'absent already done: skipped', JSON.stringify(result));
+check(settingsGetCount() === 1 && state.queries.length === 0, 'absent already done: reads only settings');
+check(state.commits.length === 0 && state.mails.length === 0 && state.fcmCalls.length === 0, 'absent already done: no sends or writes');
+
+// Absent pass creates deterministic notification once, push before email.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedDoc('students', 'stu-2', {
+  id: 'stu-2',
+  studentName: 'Withdrawn Student',
+  guardianName: 'Parent Two',
+  guardianEmail: 'parent2@example.com',
+  approved: true,
+  approvedAt: manilaDate(19900, 8, 0),
+  status: 'withdrawn',
+  statusChangedAt: manilaDate(19999, 12, 0),
+  createdAt: manilaDate(19900, 8, 0)
+});
+seedDoc('students', 'stu-3', {
+  id: 'stu-3',
+  studentName: 'Pending Student',
+  guardianName: 'Parent Three',
+  guardianEmail: 'parent3@example.com',
+  approved: false,
+  createdAt: manilaDate(19900, 8, 0)
+});
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.ok === true && result.logDay === LOG_DAY, 'absent run: returns today logDay', JSON.stringify(result));
+check(result.created === 1 && result.done === true && result.remaining === 0 && result.retried === 0, 'absent run: creates and completes one absent notification', JSON.stringify(result));
+check(scriptProps.ABSENT_DONE_LOGDAY === String(LOG_DAY), 'absent run: sets ABSENT_DONE_LOGDAY');
+check(scriptProps.ABSENT_DONE_LOGDAY && state.propWrites.some((w) => w.key === 'ABSENT_DONE_LOGDAY' && w.value === String(LOG_DAY)), 'absent run: done property written once');
+const absentDoc = notificationDoc('stu-1_20000_absent');
+check(!notificationDoc('stu-2_20000_absent') && !notificationDoc('stu-3_20000_absent'), 'absent run: skips withdrawn and unapproved students');
+check(!!absentDoc, 'absent run: deterministic notification doc id');
+check(getString(absentDoc, 'type') === 'absent', 'absent run: notification type absent');
+check(getString(absentDoc, 'attendanceId') === '', 'absent run: empty attendanceId');
+check(getInteger(absentDoc, 'logDay') === LOG_DAY, 'absent run: logDay stored');
+check(getStatus(absentDoc) === 'sent' && getChannelsEmail(absentDoc) === 'sent', 'absent run: email sent');
+check(getChannelsPush(absentDoc) === 'sent', 'absent run: push sent');
+check(getInteger(absentDoc, 'pushAttempts') === 1, 'absent run: pushAttempts 1');
+check(state.mails.length === 1 && state.fcmCalls.length === 1, 'absent run: one email and one push');
+check(state.events.indexOf('fcm') !== -1 && state.events.indexOf('mail') !== -1 &&
+  state.events.indexOf('fcm') < state.events.indexOf('mail'), 'absent run: push sent before email');
+const attendanceQueries = state.queries.filter((q) => q.collectionId === 'attendance');
+check(attendanceQueries.length === 1, 'absent run: attendance fetched in one query', String(attendanceQueries.length));
+check(attendanceQueries[0].filter.field.fieldPath === 'logDay' &&
+  attendanceQueries[0].filter.value.integerValue === String(LOG_DAY), 'absent run: attendance query filtered by today logDay');
+check(state.queries.every((q) => q.auth === 'Bearer ' + OAUTH_TOKEN), 'absent run: queries use service account token');
+check(state.commitAuths.length === 2 && state.commitAuths.every((a) => a === 'Bearer ' + OAUTH_TOKEN), 'absent run: creates and updates with service account token');
+// Simulate a rerun without the done property: no duplicate notification/send.
+delete scriptProps.ABSENT_DONE_LOGDAY;
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.done === true && result.created === 0 && result.handledExisting === 1 && result.remaining === 0, 'absent rerun: recognizes existing handled notification', JSON.stringify(result));
+check(state.docs.notifications.size === 1 && state.mails.length === 1 && state.fcmCalls.length === 1, 'absent rerun: no duplicate notification or sends');
+check(scriptProps.ABSENT_DONE_LOGDAY === String(LOG_DAY), 'absent rerun: sets done property');
+
+// Retry pass retries today's failed channels, push first, preserving push state.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedNotification('stu-1_20000_absent', {
+  attendanceId: '',
+  studentId: 'stu-1',
+  logDay: LOG_DAY,
+  type: 'absent',
+  guardianEmail: 'parent@example.com',
+  channel: 'email',
+  channels: { email: 'failed', push: 'failed' },
+  status: 'failed',
+  attempts: 1,
+  lastError: 'smtp temp',
+  pushAttempts: 1,
+  pushLastError: 'UNAVAILABLE',
+  createdAt: manilaDate(LOG_DAY, 10, 5),
+  updatedAt: manilaDate(LOG_DAY, 10, 5)
+});
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.retried === 1 && result.created === 0 && result.done === true && result.remaining === 0, 'absent retry: retries failed email and push', JSON.stringify(result));
+check(state.mails.length === 1 && state.fcmCalls.length === 1, 'absent retry: sends email and push once each');
+check(state.events.indexOf('fcm') !== -1 && state.events.indexOf('mail') !== -1 &&
+  state.events.indexOf('fcm') < state.events.indexOf('mail'), 'absent retry: push sent before email');
+const absentRetryDoc = notificationDoc('stu-1_20000_absent');
+check(getStatus(absentRetryDoc) === 'sent' && getChannelsEmail(absentRetryDoc) === 'sent', 'absent retry: email ends sent');
+check(getChannelsPush(absentRetryDoc) === 'sent', 'absent retry: push ends sent');
+check(getInteger(absentRetryDoc, 'attempts') === 2, 'absent retry: email attempts incremented');
+check(getInteger(absentRetryDoc, 'pushAttempts') === 2, 'absent retry: push attempts incremented');
+check(!absentRetryDoc.fields.pushLastError, 'absent retry: pushLastError cleared');
+check(state.docs.notifications.size === 1, 'absent retry: no duplicate notification created');
+
+// Quota failure leaves ABSENT_DONE unset; next run retries email without resending push.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+state.quota = 0;
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.created === 1 && result.done === false && result.remaining === 1, 'absent quota failure: not marked done', JSON.stringify(result));
+check(!scriptProps.ABSENT_DONE_LOGDAY, 'absent quota failure: done property not set');
+const absentQuotaDoc = notificationDoc('stu-1_20000_absent');
+check(getChannelsPush(absentQuotaDoc) === 'sent', 'absent quota failure: push still sent');
+check(getChannelsEmail(absentQuotaDoc) === 'failed' && getStatus(absentQuotaDoc) === 'failed', 'absent quota failure: email marked failed');
+check(state.mails.length === 0 && state.fcmCalls.length === 1, 'absent quota failure: push sent, email not sent');
+state.quota = 100;
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.retried === 1 && result.done === true && result.remaining === 0, 'absent quota recovery: retries email and completes', JSON.stringify(result));
+check(scriptProps.ABSENT_DONE_LOGDAY === String(LOG_DAY), 'absent quota recovery: sets done property');
+check(state.mails.length === 1 && state.fcmCalls.length === 1, 'absent quota recovery: email sent, push not resent');
+const absentQuotaRetryDoc = notificationDoc('stu-1_20000_absent');
+check(getStatus(absentQuotaRetryDoc) === 'sent' && getChannelsEmail(absentQuotaRetryDoc) === 'sent', 'absent quota recovery: email sent');
+check(getChannelsPush(absentQuotaRetryDoc) === 'sent' && getInteger(absentQuotaRetryDoc, 'pushAttempts') === 1, 'absent quota recovery: push stays sent');
+check(getInteger(absentQuotaRetryDoc, 'attempts') === 2, 'absent quota recovery: email attempts incremented');
+
+// Push-only retry preserves sent email status and does not resend email.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'fcm-token-1');
+seedNotification('stu-1_20000_absent', {
+  attendanceId: '',
+  studentId: 'stu-1',
+  logDay: LOG_DAY,
+  type: 'absent',
+  guardianEmail: 'parent@example.com',
+  channel: 'email',
+  channels: { email: 'sent', push: 'failed' },
+  status: 'sent',
+  attempts: 1,
+  pushAttempts: 2,
+  pushLastError: 'UNAVAILABLE',
+  createdAt: manilaDate(LOG_DAY, 10, 5),
+  updatedAt: manilaDate(LOG_DAY, 10, 5)
+});
+result = sandbox.processAbsentNotifications(ABSENT_NOW);
+check(result.retried === 1 && result.done === true && result.remaining === 0, 'absent push-only retry: completes', JSON.stringify(result));
+check(state.mails.length === 0 && state.fcmCalls.length === 1, 'absent push-only retry: only push sent');
+const pushOnlyRetryDoc = notificationDoc('stu-1_20000_absent');
+check(getStatus(pushOnlyRetryDoc) === 'sent' && getChannelsEmail(pushOnlyRetryDoc) === 'sent', 'absent push-only retry: email sent preserved');
+check(getChannelsPush(pushOnlyRetryDoc) === 'sent', 'absent push-only retry: push sent');
+check(getInteger(pushOnlyRetryDoc, 'pushAttempts') === 3, 'absent push-only retry: pushAttempts incremented');
+check(!pushOnlyRetryDoc.fields.pushLastError, 'absent push-only retry: pushLastError cleared');
+
+// Trigger install removes duplicates and creates one 15-minute trigger; remove deletes it.
+resetState();
+const otherTrigger = { getHandlerFunction: () => 'otherJob' };
+const dupTrigger1 = { getHandlerFunction: () => 'sendAbsentNotifications' };
+const dupTrigger2 = { getHandlerFunction: () => 'sendAbsentNotifications' };
+state.triggers = [otherTrigger, dupTrigger1, dupTrigger2];
+let triggerResult = sandbox.installAbsentTrigger();
+check(triggerResult.ok === true && triggerResult.everyMinutes === 15, 'installAbsentTrigger: returns 15-minute config');
+const installedAbsentTriggers = state.triggers.filter((t) => t.getHandlerFunction() === 'sendAbsentNotifications');
+check(installedAbsentTriggers.length === 1, 'installAbsentTrigger: leaves exactly one absent trigger');
+check(installedAbsentTriggers[0].minutes === 15, 'installAbsentTrigger: trigger runs every 15 minutes');
+check(state.triggers.some((t) => t.getHandlerFunction() === 'otherJob'), 'installAbsentTrigger: keeps unrelated triggers');
+triggerResult = sandbox.removeAbsentTrigger();
+check(triggerResult.ok === true && triggerResult.removed === 1, 'removeAbsentTrigger: removes absent trigger');
+check(state.triggers.filter((t) => t.getHandlerFunction() === 'sendAbsentNotifications').length === 0, 'removeAbsentTrigger: no absent triggers left');
+check(state.triggers.some((t) => t.getHandlerFunction() === 'otherJob'), 'removeAbsentTrigger: keeps unrelated triggers');
+
+// --- 14. Helper behavior exposed for tests ---
 check(sandbox.buildNotificationId('stu-9', 20000, 'departure') === 'stu-9_20000_departure', 'buildNotificationId helper matches shared format');
 check(sandbox.deriveEventTypeForAttendance('time_in', manilaDate(LOG_DAY, 8, 1).getTime(), { lateAfter: '08:00' }) === 'late', 'worker derives late after lateAfter');
 check(sandbox.deriveEventTypeForAttendance('time_out', manilaDate(LOG_DAY, 14, 0).getTime(), { earlyDepartureBefore: '' }) === 'departure', 'worker derives departure when early cutoff blank');

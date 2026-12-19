@@ -136,7 +136,25 @@ The browser never writes to `staff`. If someone signs in but sees "This account 
 - The Apps Script can belong to a different Google account than the Firebase project. If you move the Firebase project, only `FIREBASE_PROJECT_ID` and `FIREBASE_API_KEY` need new values.
 - Use a dedicated school Gmail account for the script, not a personal account. Recipients can see the sending address.
 
-### 5. Hosting (Firebase Hosting)
+### 5. Push notifications (FCM) and absent trigger
+
+Push notifications use FCM HTTP v1 from Apps Script (Spark plan is enough).
+
+1. In the Firebase console, open **Project settings → Service accounts → Generate new private key** and download the JSON file. Do not commit it, paste it into source code, or leave it in the project folder.
+2. In the Apps Script project, open **Project Settings → Script properties** and add:
+
+   | Property | Value |
+   |----------|-------|
+   | `FCM_SERVICE_ACCOUNT` | Full contents of the service-account JSON file (secret; never commit) |
+   | `ABSENT_DONE_LOGDAY` | Managed automatically by the absent trigger; do not set manually unless resetting a test day |
+
+   `EMAIL_DRY_RUN=true` skips both email and push. The service account is used server-side to read/delete parent device tokens and send pushes; the JSON and OAuth tokens are never logged.
+3. In the Apps Script editor, select and run `installAbsentTrigger()` once and approve the authorization prompt. It removes duplicate `sendAbsentNotifications` triggers and installs a single time-driven trigger every 15 minutes. Run `removeAbsentTrigger()` to remove it.
+4. Deploy a new web app version after changing `apps-script/Code.gs` (see above). Script property changes do not need a new deployment.
+
+The absent trigger runs after `absentAfter` on school days, processes students in batches, stops after about 4 minutes (the next trigger continues), retries today's failed email/push channels within their attempt limits, and sets `ABSENT_DONE_LOGDAY` only when every approved, non-withdrawn student for that day is handled.
+
+### 6. Hosting (Firebase Hosting)
 
 ```bash
 firebase use gcnhs-attendance
@@ -156,7 +174,7 @@ After deploying:
 
 Deploying makes the registration page public on the internet. Use fake data until the privacy notice has been approved by the school.
 
-### 6. Custom domain (optional)
+### 7. Custom domain (optional)
 
 Firebase Hosting connects a domain you already own. It does not sell domains.
 
@@ -168,7 +186,7 @@ Firebase Hosting connects a domain you already own. It does not sell domains.
 6. Check that the parent login redirect uses the current site address (`window.location.origin`) and not a hardcoded address.
 7. If the Google Cloud API key is restricted to specific domains, add the new domain there too.
 
-### 7. Local development
+### 8. Local development
 
 1. Open the folder in VS Code and install the **Live Server** extension.
 2. Right-click `index.html` and choose **Open with Live Server**. The page opens at `http://127.0.0.1:5500`. Opening files with `file://` does not work with JavaScript modules.

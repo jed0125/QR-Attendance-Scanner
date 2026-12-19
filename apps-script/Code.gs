@@ -9,6 +9,8 @@
  *   - SCHOOL_NAME: Fallback display name of the school when settings/school has no schoolName
  *   - SCHOOL_PHONE: Optional school phone number shown in departure emails
  *   - REPLY_TO: Optional reply-to email address
+ *   - FCM_SERVICE_ACCOUNT: Firebase service-account JSON (never commit or log)
+ *   - ABSENT_DONE_LOGDAY: Managed automatically by the absent trigger
  *
  * Notification events (Task A):
  *   arrival, departure, late, absent, earlyDeparture
@@ -25,6 +27,13 @@ var MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
 var DAY_MS = 24 * 60 * 60 * 1000;
 var STALE_SENDING_MS = 125000;
 var MAX_EMAIL_ATTEMPTS = 3;
+var MAX_PUSH_ATTEMPTS = 5;
+var PUSH_RETRY_BASE_MS = 500;
+var ABSENT_RUN_BUDGET_MS = 4 * 60 * 1000;
+var ABSENT_BATCH_SIZE = 20;
+var OAUTH_TOKEN_CACHE_SECONDS = 3000;
+var DEFAULT_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+var FCM_OAUTH_SCOPES = 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore';
 
 var NOTIFICATION_TYPES = ['arrival', 'departure', 'late', 'absent', 'earlyDeparture'];
 var SCAN_EVENT_TYPES = ['arrival', 'departure', 'late', 'earlyDeparture'];
@@ -227,11 +236,21 @@ function doPost(e) {
     }
 
     const hadLastError = !!notificationResult.hadLastError;
+    const existingPushState = notificationResult.pushState ||
+      { status: 'pending', attempts: null, lastError: null, clearLastError: false };
 
     // Respect parent notification preferences. Missing parent document or
     // missing prefs means all defaults (enabled).
-    const parentPrefs = getParentPrefsByEmail(guardianEmail, idToken);
-    if (!isEmailEnabledForEvent(parentPrefs, expectedEvent.type)) {
+    const parentRecord = findParentByEmail(guardianEmail, idToken);
+    const parentPrefs = parentRecord ? parentRecord.prefs : null;
+    const emailEnabled = isEmailEnabledForEvent(parentPrefs, expectedEvent.type);
+    const pushEnabled = isPushEnabledForEvent(parentPrefs, expectedEvent.type);
+    const dryRun = PropertiesService.getScriptProperties().getProperty('EMAIL_DRY_RUN') === 'true';
+
+    if (!emailEnabled && !pushEnabled) {
+      const pushSkip = hasChannels
+        ? { status: 'skipped', attempts: 0, lastError: null, clearLastError: true }
+        : null;
       const skipRes = commitNotificationUpdate(
         notificationId,
         'skipped',
@@ -239,7 +258,8 @@ function doPost(e) {
         idToken,
         null,
         hadLastError,
-        hasChannels
+        hasChannels,
+        pushSkip
       );
       if (!skipRes.ok) {
         return jsonResponse({
@@ -252,9 +272,10 @@ function doPost(e) {
       return jsonResponse({ ok: true, status: 'skipped', reason: 'preferences', remainingQuota: MailApp.getRemainingDailyQuota() });
     }
 
-    // Check dry-run mode
-    const dryRun = PropertiesService.getScriptProperties().getProperty('EMAIL_DRY_RUN') === 'true';
     if (dryRun) {
+      const pushDry = hasChannels
+        ? { status: 'skipped', attempts: 0, lastError: null, clearLastError: true }
+        : null;
       const skipRes = commitNotificationUpdate(
         notificationId,
         'skipped',
@@ -262,7 +283,8 @@ function doPost(e) {
         idToken,
         null,
         hadLastError,
-        hasChannels
+        hasChannels,
+        pushDry
       );
       if (!skipRes.ok) {
         return jsonResponse({
@@ -275,24 +297,56 @@ function doPost(e) {
       return jsonResponse({ ok: true, status: 'skipped', remainingQuota: MailApp.getRemainingDailyQuota() });
     }
 
-    // Check daily email quota
-    const remainingQuota = MailApp.getRemainingDailyQuota();
-    if (remainingQuota <= 0) {
-      commitNotificationUpdate(notificationId, 'failed', 'daily limit reached', idToken, null, false, hasChannels);
-      return jsonResponse({ ok: false, error: 'quota', remainingQuota: 0 });
+    // Deliver email independently; quota or SMTP failures never block push.
+    let emailResult = { status: 'skipped', lastError: null, quotaError: false };
+    if (emailEnabled) {
+      const remainingQuota = MailApp.getRemainingDailyQuota();
+      if (remainingQuota <= 0) {
+        emailResult = { status: 'failed', lastError: 'daily limit reached', quotaError: true };
+      } else {
+        const schoolName = resolveSchoolName(settings);
+        const sendRes = sendAttendanceEmail(
+          studentName,
+          guardianEmail,
+          expectedEvent.type,
+          createdAt,
+          guardianName,
+          schoolName
+        );
+        emailResult = sendRes.ok
+          ? { status: 'sent', lastError: null, quotaError: false }
+          : { status: 'failed', lastError: sendRes.error, quotaError: false };
+      }
     }
 
-    // Send the email
-    const schoolName = resolveSchoolName(settings);
-    const emailResult = sendAttendanceEmail(
-      studentName,
-      guardianEmail,
-      expectedEvent.type,
-      createdAt,
-      guardianName,
-      schoolName
-    );
-    if (emailResult.ok) {
+    // Deliver push independently; failures never block email.
+    let pushStateResult = existingPushState;
+    if (hasChannels) {
+      const pushRes = deliverPushChannel({
+        notificationId: notificationId,
+        studentId: studentId,
+        logDay: logDay,
+        type: expectedEvent.type,
+        guardianEmail: guardianEmail,
+        studentName: studentName,
+        prefs: parentPrefs,
+        existingPushState: existingPushState,
+        hasChannels: hasChannels,
+        parentRecord: parentRecord,
+        firestoreAuthToken: idToken,
+        dryRun: false
+      });
+      if (pushRes && !pushRes.preserve) {
+        pushStateResult = {
+          status: pushRes.status,
+          attempts: typeof pushRes.attempts === 'number' ? pushRes.attempts : 0,
+          lastError: pushRes.lastError || null,
+          clearLastError: !!pushRes.clearLastError || !pushRes.lastError
+        };
+      }
+    }
+
+    if (emailResult.status === 'sent') {
       let updateSuccess = false;
       for (let attempt = 1; attempt <= 3; attempt++) {
         const updateRes = commitNotificationUpdate(
@@ -302,7 +356,8 @@ function doPost(e) {
           idToken,
           null,
           hadLastError,
-          hasChannels
+          hasChannels,
+          pushStateResult
         );
         if (updateRes.ok) {
           updateSuccess = true;
@@ -318,11 +373,69 @@ function doPost(e) {
         return jsonResponse({ ok: false, status: 'status_update_failed', error: 'Email sent but status update failed', remainingQuota: MailApp.getRemainingDailyQuota() });
       }
 
-      return jsonResponse({ ok: true, status: 'sent', remainingQuota: MailApp.getRemainingDailyQuota() });
-    } else {
-      commitNotificationUpdate(notificationId, 'failed', emailResult.error, idToken, null, false, hasChannels);
-      return jsonResponse({ ok: false, status: 'failed', reason: emailResult.error, remainingQuota: MailApp.getRemainingDailyQuota() });
+      return jsonResponse({
+        ok: true,
+        status: 'sent',
+        pushStatus: hasChannels && pushStateResult ? pushStateResult.status : undefined,
+        remainingQuota: MailApp.getRemainingDailyQuota()
+      });
     }
+
+    if (emailResult.status === 'failed') {
+      commitNotificationUpdate(
+        notificationId,
+        'failed',
+        emailResult.lastError,
+        idToken,
+        null,
+        false,
+        hasChannels,
+        pushStateResult
+      );
+      if (emailResult.quotaError) {
+        return jsonResponse({
+          ok: false,
+          error: 'quota',
+          pushStatus: hasChannels && pushStateResult ? pushStateResult.status : undefined,
+          remainingQuota: 0
+        });
+      }
+      return jsonResponse({
+        ok: false,
+        status: 'failed',
+        reason: emailResult.lastError,
+        pushStatus: hasChannels && pushStateResult ? pushStateResult.status : undefined,
+        remainingQuota: MailApp.getRemainingDailyQuota()
+      });
+    }
+
+    // Email skipped by preferences, push may still have been delivered.
+    const skipRes = commitNotificationUpdate(
+      notificationId,
+      'skipped',
+      null,
+      idToken,
+      null,
+      hadLastError,
+      hasChannels,
+      pushStateResult
+    );
+    if (!skipRes.ok) {
+      return jsonResponse({
+        ok: false,
+        status: 'status_update_failed',
+        error: 'Notification skipped by preferences but status update failed',
+        remainingQuota: MailApp.getRemainingDailyQuota()
+      });
+    }
+    const pushSent = hasChannels && pushStateResult && pushStateResult.status === 'sent';
+    return jsonResponse({
+      ok: true,
+      status: pushSent ? 'sent' : 'skipped',
+      reason: pushSent ? undefined : 'preferences',
+      pushStatus: hasChannels && pushStateResult ? pushStateResult.status : undefined,
+      remainingQuota: MailApp.getRemainingDailyQuota()
+    });
 
   } catch (error) {
     // Never leak stack traces or tokens in responses
@@ -373,6 +486,17 @@ function verifyIdToken(idToken) {
  * @return {Object|null}
  */
 function getFirestoreDoc(docId, collection, idToken) {
+  return getFirestoreDocWithToken(docId, collection, idToken);
+}
+
+/**
+ * Get a Firestore document with any bearer token (Firebase ID token or OAuth).
+ * @param {string} docId
+ * @param {string} collection
+ * @param {string} authToken
+ * @return {Object|null}
+ */
+function getFirestoreDocWithToken(docId, collection, authToken) {
   const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
   if (!projectId) {
     throw new Error('FIREBASE_PROJECT_ID not configured');
@@ -384,7 +508,7 @@ function getFirestoreDoc(docId, collection, idToken) {
   const options = {
     method: 'get',
     headers: {
-      'Authorization': 'Bearer ' + idToken
+      'Authorization': 'Bearer ' + authToken
     },
     muteHttpExceptions: true
   };
@@ -404,6 +528,95 @@ function getFirestoreDoc(docId, collection, idToken) {
 }
 
 /**
+ * Run a simple Firestore query and return the matching document objects.
+ * @param {string} collectionId
+ * @param {Object|null} fieldFilter
+ * @param {string} authToken
+ * @param {number} [limit]
+ * @return {Object[]}
+ */
+function queryFirestoreCollection(collectionId, fieldFilter, authToken, limit) {
+  const structuredQuery = {
+    from: [{ collectionId: collectionId }]
+  };
+  if (fieldFilter) {
+    structuredQuery.where = { fieldFilter: fieldFilter };
+  }
+  if (typeof limit === 'number' && limit > 0) {
+    structuredQuery.limit = limit;
+  }
+  return runFirestoreQuery(structuredQuery, authToken);
+}
+
+/**
+ * Execute a structuredQuery with bearer auth and return document objects.
+ * @param {Object} structuredQuery
+ * @param {string} authToken
+ * @return {Object[]}
+ */
+function runFirestoreQuery(structuredQuery, authToken) {
+  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  if (!projectId) {
+    throw new Error('FIREBASE_PROJECT_ID not configured');
+  }
+
+  const url = 'https://firestore.googleapis.com/v1/projects/' + projectId +
+    '/databases/(default)/documents:runQuery';
+
+  const options = {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'Authorization': 'Bearer ' + authToken
+    },
+    payload: JSON.stringify({ structuredQuery: structuredQuery }),
+    muteHttpExceptions: true
+  };
+
+  const response = UrlFetchApp.fetch(url, options);
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Firestore query failed: ' + response.getResponseCode());
+  }
+  const parsed = JSON.parse(response.getContentText());
+  const docs = [];
+  if (!Array.isArray(parsed)) return docs;
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    if (entry && entry.document && entry.document.fields) {
+      docs.push(entry.document);
+    }
+  }
+  return docs;
+}
+
+/**
+ * Look up a parent document by guardian email.
+ * Returns { uid, prefs, doc } or null.
+ * @param {string} guardianEmail
+ * @param {string} authToken
+ * @return {Object|null}
+ */
+function findParentByEmail(guardianEmail, authToken) {
+  if (!guardianEmail) return null;
+  try {
+    const docs = queryFirestoreCollection('parents', {
+      field: { fieldPath: 'email' },
+      op: 'EQUAL',
+      value: { stringValue: String(guardianEmail).toLowerCase() }
+    }, authToken, 1);
+    if (!docs.length) return null;
+    const doc = docs[0];
+    return {
+      uid: getDocIdFromName(doc.name),
+      prefs: parseParentPrefsFromDoc(doc),
+      doc: doc
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * Look up a parent document by guardian email with a Firestore runQuery call.
  * Returns the parent's prefs map (with defaults filled in) or null.
  * @param {string} guardianEmail
@@ -411,57 +624,19 @@ function getFirestoreDoc(docId, collection, idToken) {
  * @return {Object|null}
  */
 function getParentPrefsByEmail(guardianEmail, idToken) {
-  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
-  if (!projectId || !guardianEmail) {
-    return null;
-  }
+  const parent = findParentByEmail(guardianEmail, idToken);
+  return parent ? parent.prefs : null;
+}
 
-  const url = 'https://firestore.googleapis.com/v1/projects/' + projectId +
-    '/databases/(default)/documents:runQuery';
-
-  const body = {
-    structuredQuery: {
-      from: [{ collectionId: 'parents' }],
-      where: {
-        fieldFilter: {
-          field: { fieldPath: 'email' },
-          op: 'EQUAL',
-          value: { stringValue: String(guardianEmail).toLowerCase() }
-        }
-      },
-      limit: 1
-    }
-  };
-
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    headers: {
-      'Authorization': 'Bearer ' + idToken
-    },
-    payload: JSON.stringify(body),
-    muteHttpExceptions: true
-  };
-
-  try {
-    const response = UrlFetchApp.fetch(url, options);
-    if (response.getResponseCode() !== 200) {
-      return null;
-    }
-    const parsed = JSON.parse(response.getContentText());
-    if (!Array.isArray(parsed)) {
-      return null;
-    }
-    for (let i = 0; i < parsed.length; i++) {
-      const entry = parsed[i];
-      if (entry && entry.document && entry.document.fields) {
-        return parseParentPrefsFromDoc(entry.document);
-      }
-    }
-  } catch (e) {
-    return null;
-  }
-  return null;
+/**
+ * Extract the document ID from a Firestore document name.
+ * @param {string} name
+ * @return {string}
+ */
+function getDocIdFromName(name) {
+  const raw = String(name || '');
+  const idx = raw.lastIndexOf('/');
+  return idx >= 0 ? decodeURIComponent(raw.slice(idx + 1)) : raw;
 }
 
 /**
@@ -503,6 +678,20 @@ function isEmailEnabledForEvent(prefs, type) {
   const emailEnabled = resolved.email !== false;
   const eventEnabled = resolved[type] !== false;
   return emailEnabled && eventEnabled;
+}
+
+/**
+ * Whether push delivery is enabled for this event type given prefs.
+ * @param {Object|null} prefs
+ * @param {string} type
+ * @return {boolean}
+ */
+function isPushEnabledForEvent(prefs, type) {
+  if (NOTIFICATION_TYPES.indexOf(type) === -1) return false;
+  const resolved = prefs || DEFAULT_PARENT_PREFS;
+  const pushEnabled = resolved.push !== false;
+  const eventEnabled = resolved[type] !== false;
+  return pushEnabled && eventEnabled;
 }
 
 /**
@@ -610,7 +799,7 @@ function commitNotificationCreate(notificationId, context, idToken) {
  * @param {boolean} [hasChannels]
  * @return {Object} {ok, statusCode}
  */
-function commitNotificationUpdate(notificationId, status, lastError, idToken, attempts, clearLastError, hasChannels) {
+function commitNotificationUpdate(notificationId, status, lastError, idToken, attempts, clearLastError, hasChannels, pushState) {
   const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
   if (!projectId) {
     throw new Error('FIREBASE_PROJECT_ID not configured');
@@ -647,15 +836,28 @@ function commitNotificationUpdate(notificationId, status, lastError, idToken, at
   // Keep channels.email as a mirror of the legacy top-level status.
   if (hasChannels) {
     const mirror = status === 'sending' ? 'retrying' : status;
+    const pushStatus = pushState && pushState.status ? pushState.status : 'pending';
     fields.channels = {
       mapValue: {
         fields: {
           email: { stringValue: mirror },
-          push: { stringValue: 'pending' }
+          push: { stringValue: pushStatus }
         }
       }
     };
     updateMask.push('channels');
+    if (pushState) {
+      if (typeof pushState.attempts === 'number' && isFinite(pushState.attempts)) {
+        fields.pushAttempts = { integerValue: String(pushState.attempts) };
+        updateMask.push('pushAttempts');
+      }
+      if (pushState.lastError) {
+        fields.pushLastError = { stringValue: String(pushState.lastError).substring(0, 500) };
+        updateMask.push('pushLastError');
+      } else if (pushState.clearLastError) {
+        updateMask.push('pushLastError');
+      }
+    }
   }
 
   updateMask.push('updatedAt');
@@ -675,6 +877,52 @@ function commitNotificationUpdate(notificationId, status, lastError, idToken, at
 }
 
 /**
+ * Push-only update for retrying a failed push without changing legacy email fields.
+ * @param {string} notificationId
+ * @param {string} authToken
+ * @param {Object} pushState
+ * @param {string} channelsEmail
+ * @return {Object} {ok, statusCode}
+ */
+function commitPushChannelUpdate(notificationId, authToken, pushState, channelsEmail) {
+  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  if (!projectId) {
+    throw new Error('FIREBASE_PROJECT_ID not configured');
+  }
+  const docName = 'projects/' + projectId + '/databases/(default)/documents/notifications/' + notificationId;
+  const fields = {
+    channels: {
+      mapValue: {
+        fields: {
+          email: { stringValue: channelsEmail || 'pending' },
+          push: { stringValue: pushState && pushState.status ? pushState.status : 'pending' }
+        }
+      }
+    }
+  };
+  const updateMask = ['channels'];
+  if (pushState && typeof pushState.attempts === 'number' && isFinite(pushState.attempts)) {
+    fields.pushAttempts = { integerValue: String(pushState.attempts) };
+    updateMask.push('pushAttempts');
+  }
+  if (pushState && pushState.lastError) {
+    fields.pushLastError = { stringValue: String(pushState.lastError).substring(0, 500) };
+    updateMask.push('pushLastError');
+  } else if (pushState && pushState.clearLastError) {
+    updateMask.push('pushLastError');
+  }
+  updateMask.push('updatedAt');
+  const writeObj = {
+    currentDocument: { exists: true },
+    updateMask: { fieldPaths: updateMask },
+    update: { name: docName, fields: fields },
+    updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }]
+  };
+  const res = executeCommit(projectId, authToken, writeObj);
+  return { ok: res.ok, statusCode: res.statusCode };
+}
+
+/**
  * Evaluate an existing notification doc and either claim it for retry or
  * report it as already handled.
  * @param {string} docId
@@ -687,18 +935,20 @@ function evaluateExistingNotification(docId, existing, idToken) {
   const attempts = getNumberField(existing, 'attempts');
   const updatedAt = getTimestampField(existing, 'updatedAt');
   const hasLastError = !!(existing.fields && existing.fields.lastError);
-  const hasChannels = !!(existing.fields && existing.fields.channels);
+  const channelState = parseNotificationChannelState(existing);
+  const hasChannels = channelState.hasChannels;
+  const pushState = channelState.pushState;
 
   // Already terminal
   if (status === 'sent' || status === 'skipped') {
-    return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels };
+    return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels, pushState: pushState };
   }
 
   // Currently sending and not stale (<= 125000 ms)
   if (status === 'sending' && updatedAt) {
     const ageMs = Date.now() - updatedAt.getTime();
     if (ageMs <= STALE_SENDING_MS) {
-      return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels };
+      return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels, pushState: pushState };
     }
   }
 
@@ -708,15 +958,22 @@ function evaluateExistingNotification(docId, existing, idToken) {
 
   if (canRetry) {
     const newAttempts = attempts + 1;
-    const result = commitNotificationUpdate(docId, 'sending', null, idToken, newAttempts, hasLastError, hasChannels);
+    const result = commitNotificationUpdate(docId, 'sending', null, idToken, newAttempts, hasLastError, hasChannels, pushState);
     if (result.ok) {
-      return { ok: true, status: 'claimed', hadLastError: false, notificationId: docId, hasChannels: hasChannels };
+      return {
+        ok: true,
+        status: 'claimed',
+        hadLastError: false,
+        notificationId: docId,
+        hasChannels: hasChannels,
+        pushState: pushState
+      };
     }
     return { ok: false, status: 'error', error: 'Failed to claim notification' };
   }
 
   // Not retryable
-  return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels };
+  return { ok: true, status: 'already', notificationId: docId, hasChannels: hasChannels, pushState: pushState };
 }
 
 /**
@@ -760,7 +1017,8 @@ function claimNotification(options) {
       status: 'claimed',
       hadLastError: false,
       notificationId: notificationId,
-      hasChannels: true
+      hasChannels: true,
+      pushState: { status: 'pending', attempts: null, lastError: null, clearLastError: false }
     };
   }
 
@@ -1306,6 +1564,978 @@ function getTimestampField(doc, fieldName) {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Parse the FCM_SERVICE_ACCOUNT script property. Returns null when absent/invalid.
+ * Never logs or returns the JSON in errors.
+ * @return {Object|null}
+ */
+function getServiceAccountConfig() {
+  const raw = PropertiesService.getScriptProperties().getProperty('FCM_SERVICE_ACCOUNT');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.client_email || !parsed.private_key) return null;
+    return parsed;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Base64url encode a byte array.
+ * @param {number[]|string[]} bytes
+ * @return {string}
+ */
+function base64UrlEncodeBytes(bytes) {
+  let encoded = Utilities.base64EncodeWebSafe(bytes);
+  encoded = String(encoded || '');
+  return encoded.replace(/=+$/g, '');
+}
+
+/**
+ * Base64url encode a UTF-8 string.
+ * @param {string} value
+ * @return {string}
+ */
+function base64UrlEncodeString(value) {
+  return base64UrlEncodeBytes(Utilities.newBlob(String(value)).getBytes());
+}
+
+/**
+ * Get a cached OAuth access token for the FCM service account (datastore + messaging).
+ * Never logs the key, assertion, or token.
+ * @return {string}
+ */
+function getServiceAccountAccessToken() {
+  const sa = getServiceAccountConfig();
+  if (!sa) {
+    throw new Error('FCM_SERVICE_ACCOUNT not configured');
+  }
+
+  const cacheKey = 'fcm_oauth_token_' + String(sa.client_email).replace(/[^a-zA-Z0-9_-]/g, '_');
+  let cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+  } catch (e) {
+    cache = null;
+  }
+  if (cache) {
+    try {
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+    } catch (e) {
+      // Ignore cache errors and fetch a fresh token.
+    }
+  }
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const tokenUrl = sa.token_uri || DEFAULT_OAUTH_TOKEN_URL;
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const claims = {
+    iss: sa.client_email,
+    scope: FCM_OAUTH_SCOPES,
+    aud: tokenUrl,
+    iat: nowSeconds,
+    exp: nowSeconds + 3600
+  };
+  const unsigned = base64UrlEncodeString(JSON.stringify(header)) + '.' +
+    base64UrlEncodeString(JSON.stringify(claims));
+  const privateKey = String(sa.private_key).replace(/\\n/g, '\n');
+  const signatureBytes = Utilities.computeRsaSha256Signature(unsigned, privateKey);
+  const assertion = unsigned + '.' + base64UrlEncodeBytes(signatureBytes);
+
+  const response = UrlFetchApp.fetch(tokenUrl, {
+    method: 'post',
+    contentType: 'application/x-www-form-urlencoded',
+    payload: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') +
+      '&assertion=' + encodeURIComponent(assertion),
+    muteHttpExceptions: true
+  });
+  const code = response.getResponseCode();
+  if (code !== 200) {
+    throw new Error('Service account auth failed: HTTP ' + code);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(response.getContentText());
+  } catch (e) {
+    throw new Error('Service account auth response invalid');
+  }
+  if (!parsed || !parsed.access_token) {
+    throw new Error('Service account auth failed: no access token');
+  }
+  const expiresIn = Number(parsed.expires_in) || 3600;
+  const ttl = Math.min(OAUTH_TOKEN_CACHE_SECONDS, Math.max(60, expiresIn - 60));
+  if (cache) {
+    try {
+      cache.put(cacheKey, parsed.access_token, ttl);
+    } catch (e) {
+      // Caching is best-effort.
+    }
+  }
+  return parsed.access_token;
+}
+
+/**
+ * Parse notification channel state from a notification document.
+ * @param {Object|null} doc
+ * @return {Object}
+ */
+function parseNotificationChannelState(doc) {
+  const fields = doc && doc.fields ? doc.fields : {};
+  const hasChannels = !!(fields.channels && fields.channels.mapValue && fields.channels.mapValue.fields);
+  let emailStatus = null;
+  let pushStatus = null;
+  if (hasChannels) {
+    const cf = fields.channels.mapValue.fields;
+    emailStatus = cf.email && typeof cf.email.stringValue === 'string' ? cf.email.stringValue : null;
+    pushStatus = cf.push && typeof cf.push.stringValue === 'string' ? cf.push.stringValue : null;
+  }
+  const hasPushAttempts = !!(fields.pushAttempts && fields.pushAttempts.integerValue !== undefined);
+  const pushAttempts = hasPushAttempts ? parseInt(fields.pushAttempts.integerValue, 10) : 0;
+  const pushLastError = fields.pushLastError && typeof fields.pushLastError.stringValue === 'string'
+    ? fields.pushLastError.stringValue
+    : null;
+  return {
+    hasChannels: hasChannels,
+    legacyStatus: getStringField(doc, 'status'),
+    emailStatus: emailStatus,
+    emailAttempts: getNumberField(doc, 'attempts'),
+    pushState: hasChannels ? {
+      status: pushStatus || 'pending',
+      attempts: hasPushAttempts ? pushAttempts : null,
+      lastError: pushLastError,
+      clearLastError: false
+    } : null,
+    pushStatus: pushStatus,
+    pushAttempts: pushAttempts,
+    pushLastError: pushLastError
+  };
+}
+
+/**
+ * List device documents for a parent using the service-account token.
+ * @param {string} uid
+ * @param {string} accessToken
+ * @return {Object[]} [{deviceId, token}]
+ */
+function listParentDevices(uid, accessToken) {
+  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  if (!projectId) throw new Error('FIREBASE_PROJECT_ID not configured');
+  const baseUrl = 'https://firestore.googleapis.com/v1/projects/' + projectId +
+    '/databases/(default)/documents/parents/' + encodeURIComponent(uid) + '/devices';
+  const devices = [];
+  let pageToken = null;
+  let guard = 0;
+  do {
+    guard++;
+    if (guard > 20) break;
+    let url = baseUrl + '?pageSize=100';
+    if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
+    const response = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: { 'Authorization': 'Bearer ' + accessToken },
+      muteHttpExceptions: true
+    });
+    const code = response.getResponseCode();
+    if (code !== 200) {
+      throw new Error('Device list failed: HTTP ' + code);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(response.getContentText() || '{}');
+    } catch (e) {
+      throw new Error('Device list response invalid');
+    }
+    const docs = parsed && Array.isArray(parsed.documents) ? parsed.documents : [];
+    for (let i = 0; i < docs.length; i++) {
+      const token = getStringField(docs[i], 'token');
+      if (!token) continue;
+      devices.push({
+        deviceId: getDocIdFromName(docs[i].name),
+        token: token
+      });
+    }
+    pageToken = parsed && parsed.nextPageToken ? parsed.nextPageToken : null;
+  } while (pageToken);
+  return devices;
+}
+
+/**
+ * Delete a dead device document using the service-account token.
+ * @param {string} uid
+ * @param {string} deviceId
+ * @param {string} accessToken
+ * @return {boolean}
+ */
+function deleteParentDevice(uid, deviceId, accessToken) {
+  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  if (!projectId) throw new Error('FIREBASE_PROJECT_ID not configured');
+  const url = 'https://firestore.googleapis.com/v1/projects/' + projectId +
+    '/databases/(default)/documents/parents/' + encodeURIComponent(uid) +
+    '/devices/' + encodeURIComponent(deviceId);
+  const response = UrlFetchApp.fetch(url, {
+    method: 'delete',
+    headers: { 'Authorization': 'Bearer ' + accessToken },
+    muteHttpExceptions: true
+  });
+  const code = response.getResponseCode();
+  return code === 200 || code === 404;
+}
+
+/**
+ * Plain text first name only (no LRN or other sensitive fields in push payloads).
+ * @param {string} studentName
+ * @return {string}
+ */
+function getPushFirstName(studentName) {
+  const trimmed = String(studentName || '').trim();
+  if (!trimmed) return 'Student';
+  const parts = trimmed.split(/\s+/);
+  return parts[0] || 'Student';
+}
+
+/**
+ * Build a privacy-safe push payload containing only first name and event.
+ * @param {string} studentName
+ * @param {string} type
+ * @param {string} studentId
+ * @param {string} notificationId
+ * @return {{title:string, body:string, data:Object}}
+ */
+function buildPushPayload(studentName, type, studentId, notificationId) {
+  const firstName = getPushFirstName(studentName);
+  let title = 'Attendance update';
+  let phrase = 'attendance updated';
+  if (type === 'arrival') {
+    title = 'Arrived at school';
+    phrase = 'arrived at school';
+  } else if (type === 'departure') {
+    title = 'Left school';
+    phrase = 'left school';
+  } else if (type === 'late') {
+    title = 'Late arrival';
+    phrase = 'arrived late';
+  } else if (type === 'absent') {
+    title = 'Marked absent';
+    phrase = 'was marked absent';
+  } else if (type === 'earlyDeparture') {
+    title = 'Left school early';
+    phrase = 'left school early';
+  }
+  return {
+    title: title,
+    body: firstName + ' ' + phrase,
+    data: {
+      type: String(type),
+      studentId: String(studentId),
+      notificationId: String(notificationId)
+    }
+  };
+}
+
+/**
+ * Send one FCM HTTP v1 message.
+ * @return {{ok:boolean, statusCode:number, errorCode:string, transient:boolean, permanent:boolean}}
+ */
+function sendFcmMessage(accessToken, projectId, deviceToken, message) {
+  const url = 'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(projectId) + '/messages:send';
+  const payload = {
+    message: {
+      token: deviceToken,
+      notification: {
+        title: message.title,
+        body: message.body
+      },
+      data: message.data
+    }
+  };
+  const response = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'Authorization': 'Bearer ' + accessToken },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  const code = response.getResponseCode();
+  if (code === 200) {
+    return { ok: true, statusCode: code, errorCode: '', transient: false, permanent: false };
+  }
+  let err = {};
+  try {
+    const parsed = JSON.parse(response.getContentText() || '{}');
+    err = (parsed && parsed.error) || {};
+  } catch (e) {
+    err = {};
+  }
+  const status = err && typeof err.status === 'string' ? err.status : '';
+  let errorCode = status;
+  if (err && Array.isArray(err.details)) {
+    for (let i = 0; i < err.details.length; i++) {
+      const detail = err.details[i];
+      if (detail && typeof detail.errorCode === 'string' && detail.errorCode) {
+        errorCode = detail.errorCode;
+        break;
+      }
+    }
+  }
+  const transient = code === 429 || code === 500 || code === 503 ||
+    status === 'UNAVAILABLE' || errorCode === 'UNAVAILABLE';
+  const permanent = errorCode === 'UNREGISTERED' || status === 'UNREGISTERED' ||
+    errorCode === 'INVALID_ARGUMENT' || status === 'INVALID_ARGUMENT';
+  return {
+    ok: false,
+    statusCode: code,
+    errorCode: errorCode || ('HTTP ' + code),
+    transient: transient,
+    permanent: permanent
+  };
+}
+
+/**
+ * Deliver the push channel independently. Returns null when push is unconfigured
+ * and should be left untouched for backwards compatibility.
+ * @param {Object} params
+ * @return {Object|null}
+ */
+function deliverPushChannel(params) {
+  if (params.dryRun) {
+    return { status: 'skipped', attempts: 0, lastError: null, clearLastError: true, reason: 'dry_run' };
+  }
+  if (!params.hasChannels) return null;
+  const existing = params.existingPushState || { status: 'pending', attempts: null, lastError: null };
+  if (existing.status === 'sent') {
+    return {
+      status: 'sent',
+      attempts: typeof existing.attempts === 'number' ? existing.attempts : 0,
+      lastError: null,
+      clearLastError: true,
+      preserved: true
+    };
+  }
+  if (!isPushEnabledForEvent(params.prefs, params.type)) {
+    return {
+      status: 'skipped',
+      attempts: typeof existing.attempts === 'number' ? existing.attempts : 0,
+      lastError: null,
+      clearLastError: true,
+      reason: 'preferences'
+    };
+  }
+  const serviceAccount = getServiceAccountConfig();
+  if (!serviceAccount) {
+    return { preserve: true };
+  }
+  if (existing.status === 'skipped') {
+    return {
+      status: 'skipped',
+      attempts: typeof existing.attempts === 'number' ? existing.attempts : 0,
+      lastError: null,
+      clearLastError: true,
+      preserved: true
+    };
+  }
+  const existingAttempts = typeof existing.attempts === 'number' ? existing.attempts : 0;
+  if ((existing.status === 'failed' || existing.status === 'retrying') &&
+      existingAttempts >= MAX_PUSH_ATTEMPTS) {
+    return {
+      status: existing.status,
+      attempts: existingAttempts,
+      lastError: existing.lastError || 'push attempts exhausted',
+      clearLastError: false,
+      preserved: true
+    };
+  }
+
+  let accessToken;
+  try {
+    accessToken = getServiceAccountAccessToken();
+  } catch (e) {
+    return {
+      status: 'failed',
+      attempts: Math.min(MAX_PUSH_ATTEMPTS, existingAttempts + 1),
+      lastError: 'FCM auth failed',
+      clearLastError: false
+    };
+  }
+
+  let parentRecord = params.parentRecord || null;
+  if (!parentRecord) {
+    parentRecord = findParentByEmail(params.guardianEmail, accessToken);
+  }
+  if (!parentRecord || !parentRecord.uid) {
+    return {
+      status: 'skipped',
+      attempts: 0,
+      lastError: null,
+      clearLastError: true,
+      reason: 'no_parent'
+    };
+  }
+
+  let devices;
+  try {
+    devices = listParentDevices(parentRecord.uid, accessToken);
+  } catch (e) {
+    return {
+      status: 'failed',
+      attempts: Math.min(MAX_PUSH_ATTEMPTS, existingAttempts + 1),
+      lastError: 'device list failed',
+      clearLastError: false
+    };
+  }
+  if (!devices.length) {
+    return {
+      status: 'skipped',
+      attempts: 0,
+      lastError: null,
+      clearLastError: true,
+      reason: 'no_devices'
+    };
+  }
+
+  const projectId = serviceAccount.project_id ||
+    PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  const message = buildPushPayload(
+    params.studentName,
+    params.type,
+    params.studentId,
+    params.notificationId
+  );
+  const remainingAttempts = Math.max(0, MAX_PUSH_ATTEMPTS - existingAttempts);
+  let sentCount = 0;
+  let overallAttempts = existingAttempts;
+  let lastError = null;
+  let sawTransient = false;
+
+  for (let d = 0; d < devices.length; d++) {
+    const device = devices[d];
+    let tokenDone = false;
+    let tokenAttempt = 0;
+    while (tokenAttempt < remainingAttempts && !tokenDone) {
+      tokenAttempt++;
+      const overall = existingAttempts + tokenAttempt;
+      if (overall > overallAttempts) overallAttempts = overall;
+      const sendRes = sendFcmMessage(accessToken, projectId, device.token, message);
+      if (sendRes.ok) {
+        sentCount++;
+        tokenDone = true;
+        break;
+      }
+      lastError = sendRes.errorCode || 'push failed';
+      if (sendRes.permanent) {
+        if (sendRes.errorCode === 'UNREGISTERED' || sendRes.errorCode === 'INVALID_ARGUMENT') {
+          try {
+            deleteParentDevice(parentRecord.uid, device.deviceId, accessToken);
+          } catch (e) {
+            // Device cleanup is best-effort; delivery outcome is still permanent.
+          }
+        }
+        tokenDone = true;
+        break;
+      }
+      if (sendRes.transient) {
+        sawTransient = true;
+        if (tokenAttempt < remainingAttempts) {
+          const delay = PUSH_RETRY_BASE_MS * Math.pow(2, tokenAttempt - 1);
+          try {
+            Utilities.sleep(delay);
+          } catch (e) {
+            // Sleep is best-effort in tests/runtime.
+          }
+          continue;
+        }
+        tokenDone = true;
+        break;
+      }
+      tokenDone = true;
+      break;
+    }
+  }
+
+  if (sentCount > 0) {
+    return {
+      status: 'sent',
+      attempts: overallAttempts || 1,
+      lastError: null,
+      clearLastError: true
+    };
+  }
+  if (sawTransient && overallAttempts < MAX_PUSH_ATTEMPTS) {
+    return {
+      status: 'retrying',
+      attempts: overallAttempts,
+      lastError: lastError || 'UNAVAILABLE',
+      clearLastError: false
+    };
+  }
+  return {
+    status: 'failed',
+    attempts: overallAttempts || Math.min(MAX_PUSH_ATTEMPTS, existingAttempts + 1),
+    lastError: lastError || 'push failed',
+    clearLastError: false
+  };
+}
+
+/**
+ * Attempt email delivery for trigger-driven notifications.
+ * @return {{status:string, lastError:string|null, quotaError:boolean}}
+ */
+function attemptEmailDelivery(studentName, guardianEmail, type, createdAt, guardianName, schoolName, prefs, dryRun) {
+  if (dryRun) return { status: 'skipped', lastError: null, quotaError: false };
+  if (!isEmailEnabledForEvent(prefs, type)) {
+    return { status: 'skipped', lastError: null, quotaError: false };
+  }
+  const remaining = MailApp.getRemainingDailyQuota();
+  if (remaining <= 0) {
+    return { status: 'failed', lastError: 'daily limit reached', quotaError: true };
+  }
+  const res = sendAttendanceEmail(studentName, guardianEmail, type, createdAt, guardianName, schoolName);
+  if (res.ok) return { status: 'sent', lastError: null, quotaError: false };
+  return { status: 'failed', lastError: res.error, quotaError: false };
+}
+
+function getCachedParent(guardianEmail, accessToken, caches) {
+  const key = String(guardianEmail || '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(caches.parents, key)) return caches.parents[key];
+  const rec = findParentByEmail(guardianEmail, accessToken);
+  caches.parents[key] = rec;
+  return rec;
+}
+
+function getCachedStudent(studentId, accessToken, caches) {
+  if (Object.prototype.hasOwnProperty.call(caches.students, studentId)) return caches.students[studentId];
+  const doc = getFirestoreDocWithToken(studentId, 'students', accessToken);
+  caches.students[studentId] = doc;
+  return doc;
+}
+
+function getCachedAttendance(attendanceId, accessToken, caches) {
+  if (Object.prototype.hasOwnProperty.call(caches.attendance, attendanceId)) return caches.attendance[attendanceId];
+  const doc = getFirestoreDocWithToken(attendanceId, 'attendance', accessToken);
+  caches.attendance[attendanceId] = doc;
+  return doc;
+}
+
+function notificationEmailNeedsRetry(doc, state) {
+  const attempts = state.emailAttempts;
+  if (state.hasChannels) {
+    if ((state.emailStatus === 'failed' || state.emailStatus === 'retrying') &&
+        attempts < MAX_EMAIL_ATTEMPTS) return true;
+  } else if (state.legacyStatus === 'failed' && attempts < MAX_EMAIL_ATTEMPTS) {
+    return true;
+  }
+  if (state.legacyStatus === 'sending' && attempts < MAX_EMAIL_ATTEMPTS) {
+    const updatedAt = getTimestampField(doc, 'updatedAt');
+    if (updatedAt && (Date.now() - updatedAt.getTime()) > STALE_SENDING_MS) return true;
+  }
+  return false;
+}
+
+function notificationPushNeedsRetry(state) {
+  return state.hasChannels &&
+    (state.pushStatus === 'failed' || state.pushStatus === 'retrying') &&
+    state.pushAttempts < MAX_PUSH_ATTEMPTS;
+}
+
+function notificationStateHandled(state) {
+  if (!state) return false;
+  const emailDone = state.legacyStatus === 'sent' || state.legacyStatus === 'skipped' ||
+    state.emailStatus === 'sent' || state.emailStatus === 'skipped' ||
+    state.emailAttempts >= MAX_EMAIL_ATTEMPTS;
+  const pushDone = !state.hasChannels || state.pushStatus === 'sent' || state.pushStatus === 'skipped' ||
+    state.pushAttempts >= MAX_PUSH_ATTEMPTS;
+  return emailDone && pushDone;
+}
+
+function getNotificationDeliveryContext(doc, accessToken, nowMillis, caches) {
+  const studentId = getStringField(doc, 'studentId') || '';
+  let guardianEmail = getStringField(doc, 'guardianEmail') || '';
+  const type = getStringField(doc, 'type') || 'arrival';
+  const logDay = getNumberField(doc, 'logDay');
+  const attendanceId = getStringField(doc, 'attendanceId') || '';
+  const studentDoc = studentId ? getCachedStudent(studentId, accessToken, caches) : null;
+  const attendanceDoc = attendanceId ? getCachedAttendance(attendanceId, accessToken, caches) : null;
+  if (!guardianEmail && studentDoc) guardianEmail = getStringField(studentDoc, 'guardianEmail') || '';
+  const studentName = (attendanceDoc && getStringField(attendanceDoc, 'studentName')) ||
+    (studentDoc && getStringField(studentDoc, 'studentName')) || 'Student';
+  const guardianName = (studentDoc && getStringField(studentDoc, 'guardianName')) || 'Parent or Guardian';
+  const createdAt = (attendanceDoc && getTimestampField(attendanceDoc, 'createdAt')) ||
+    getTimestampField(doc, 'createdAt') || new Date(nowMillis);
+  return {
+    studentId: studentId,
+    guardianEmail: guardianEmail,
+    type: type,
+    logDay: logDay,
+    studentName: studentName,
+    guardianName: guardianName,
+    createdAt: createdAt
+  };
+}
+
+function processRetryNotification(doc, notificationId, accessToken, settings, nowMillis, dryRun, caches) {
+  const state = parseNotificationChannelState(doc);
+  const emailNeeds = notificationEmailNeedsRetry(doc, state);
+  const pushNeeds = notificationPushNeedsRetry(state);
+  if (!emailNeeds && !pushNeeds) return { attempted: false, state: state };
+  const ctx = getNotificationDeliveryContext(doc, accessToken, nowMillis, caches);
+  if (!ctx.guardianEmail) return { attempted: false, state: state };
+  const parentRecord = getCachedParent(ctx.guardianEmail, accessToken, caches);
+  const prefs = parentRecord ? parentRecord.prefs : null;
+  const schoolName = resolveSchoolName(settings);
+  let emailClaimed = false;
+  let emailAttempts = state.emailAttempts;
+  let currentPushState = state.pushState;
+  if (emailNeeds) {
+    const claim = evaluateExistingNotification(notificationId, doc, accessToken);
+    if (claim.ok && claim.status === 'claimed') {
+      emailClaimed = true;
+      emailAttempts = state.emailAttempts + 1;
+      if (claim.pushState) currentPushState = claim.pushState;
+    }
+  }
+  // Push is attempted before email for the absent/trigger pass.
+  let pushStateResult = currentPushState;
+  const shouldAttemptPush = state.hasChannels &&
+    (pushNeeds || (emailClaimed && currentPushState &&
+      currentPushState.status !== 'sent' && currentPushState.status !== 'skipped'));
+  if (shouldAttemptPush) {
+    const pushRes = deliverPushChannel({
+      notificationId: notificationId,
+      studentId: ctx.studentId,
+      logDay: ctx.logDay,
+      type: ctx.type,
+      guardianEmail: ctx.guardianEmail,
+      studentName: ctx.studentName,
+      prefs: prefs,
+      existingPushState: currentPushState,
+      hasChannels: state.hasChannels,
+      parentRecord: parentRecord,
+      firestoreAuthToken: accessToken,
+      dryRun: dryRun
+    });
+    if (pushRes && !pushRes.preserve) {
+      pushStateResult = {
+        status: pushRes.status,
+        attempts: typeof pushRes.attempts === 'number' ? pushRes.attempts : 0,
+        lastError: pushRes.lastError || null,
+        clearLastError: !!pushRes.clearLastError || !pushRes.lastError
+      };
+    }
+  }
+  if (emailClaimed) {
+    const emailRes = attemptEmailDelivery(
+      ctx.studentName, ctx.guardianEmail, ctx.type, ctx.createdAt,
+      ctx.guardianName, schoolName, prefs, dryRun
+    );
+    const finalStatus = emailRes.status;
+    const lastErr = finalStatus === 'failed' ? emailRes.lastError : null;
+    commitNotificationUpdate(notificationId, finalStatus, lastErr, accessToken, null, false, true, pushStateResult);
+    return {
+      attempted: true,
+      state: {
+        hasChannels: true,
+        legacyStatus: finalStatus,
+        emailStatus: finalStatus,
+        emailAttempts: emailAttempts,
+        pushStatus: pushStateResult ? pushStateResult.status : state.pushStatus,
+        pushAttempts: pushStateResult && typeof pushStateResult.attempts === 'number'
+          ? pushStateResult.attempts : state.pushAttempts,
+        pushLastError: pushStateResult ? pushStateResult.lastError : null
+      }
+    };
+  }
+  if (shouldAttemptPush && pushStateResult && state.hasChannels) {
+    commitPushChannelUpdate(
+      notificationId,
+      accessToken,
+      pushStateResult,
+      state.emailStatus || 'pending'
+    );
+    return {
+      attempted: true,
+      state: {
+        hasChannels: true,
+        legacyStatus: state.legacyStatus,
+        emailStatus: state.emailStatus,
+        emailAttempts: state.emailAttempts,
+        pushStatus: pushStateResult.status,
+        pushAttempts: typeof pushStateResult.attempts === 'number'
+          ? pushStateResult.attempts : state.pushAttempts,
+        pushLastError: pushStateResult.lastError || null
+      }
+    };
+  }
+  return { attempted: false, state: state };
+}
+
+function createAbsentNotificationForStudent(studentDoc, studentId, logDay, accessToken, settings, nowMillis, dryRun, caches) {
+  const notificationId = buildNotificationId(studentId, logDay, 'absent');
+  const guardianEmail = getStringField(studentDoc, 'guardianEmail') || '';
+  const studentName = getStringField(studentDoc, 'studentName') || 'Student';
+  const guardianName = getStringField(studentDoc, 'guardianName') || 'Parent or Guardian';
+  const createRes = commitNotificationCreate(notificationId, {
+    attendanceId: '',
+    studentId: studentId,
+    logDay: logDay,
+    type: 'absent',
+    guardianEmail: guardianEmail
+  }, accessToken);
+  if (!createRes.ok) {
+    if (createRes.status === 'exists') {
+      const existing = getFirestoreDocWithToken(notificationId, 'notifications', accessToken);
+      if (existing) {
+        return { attempted: false, state: parseNotificationChannelState(existing), exists: true };
+      }
+    }
+    return { attempted: false, state: null, error: true };
+  }
+
+  const parentRecord = getCachedParent(guardianEmail, accessToken, caches);
+  const prefs = parentRecord ? parentRecord.prefs : null;
+  const schoolName = resolveSchoolName(settings);
+  const existingPushState = { status: 'pending', attempts: null, lastError: null, clearLastError: false };
+  const pushRes = deliverPushChannel({
+    notificationId: notificationId,
+    studentId: studentId,
+    logDay: logDay,
+    type: 'absent',
+    guardianEmail: guardianEmail,
+    studentName: studentName,
+    prefs: prefs,
+    existingPushState: existingPushState,
+    hasChannels: true,
+    parentRecord: parentRecord,
+    firestoreAuthToken: accessToken,
+    dryRun: dryRun
+  });
+  let pushState = existingPushState;
+  if (pushRes && !pushRes.preserve) {
+    pushState = {
+      status: pushRes.status,
+      attempts: typeof pushRes.attempts === 'number' ? pushRes.attempts : 0,
+      lastError: pushRes.lastError || null,
+      clearLastError: !!pushRes.clearLastError || !pushRes.lastError
+    };
+  }
+  const emailRes = attemptEmailDelivery(
+    studentName, guardianEmail, 'absent', new Date(nowMillis),
+    guardianName, schoolName, prefs, dryRun
+  );
+  const finalStatus = emailRes.status;
+  const lastErr = finalStatus === 'failed' ? emailRes.lastError : null;
+  commitNotificationUpdate(notificationId, finalStatus, lastErr, accessToken, null, false, true, pushState);
+  return {
+    attempted: true,
+    state: {
+      hasChannels: true,
+      legacyStatus: finalStatus,
+      emailStatus: finalStatus,
+      emailAttempts: 1,
+      pushStatus: pushState.status,
+      pushAttempts: typeof pushState.attempts === 'number' ? pushState.attempts : 0,
+      pushLastError: pushState.lastError || null
+    }
+  };
+}
+
+/**
+ * Time-driven trigger entry point. Runs after absentAfter on school days.
+ * Safe to run repeatedly; processes in batches with a ~4 minute budget.
+ * @return {Object}
+ */
+function sendAbsentNotifications() {
+  return processAbsentNotifications(Date.now());
+}
+
+function processAbsentNotifications(nowMillis) {
+  const startedAt = Date.now();
+  const effectiveNow = typeof nowMillis === 'number' ? nowMillis : Date.now();
+  const logDay = logDayFromMillisGS(effectiveNow);
+  const props = PropertiesService.getScriptProperties();
+  let accessToken;
+  try {
+    accessToken = getServiceAccountAccessToken();
+  } catch (e) {
+    return { ok: false, status: 'error', reason: 'service_account' };
+  }
+  const settingsDoc = getFirestoreDocWithToken('school', 'settings', accessToken);
+  const settings = parseSettingsFromDoc(settingsDoc);
+  const doneLogDay = props.getProperty('ABSENT_DONE_LOGDAY');
+  if (doneLogDay === String(logDay)) {
+    return { ok: true, status: 'skipped', reason: 'already_done', logDay: logDay };
+  }
+  const absentAfter = (settings.absentAfter && TIME_RE.test(settings.absentAfter))
+    ? settings.absentAfter : DEFAULT_SETTINGS.absentAfter;
+  if (manilaMinutes(effectiveNow) < parseTimeToMinutes(absentAfter)) {
+    return { ok: true, status: 'skipped', reason: 'before_absent_after', logDay: logDay };
+  }
+  if (isNoClassLogDayGS({ logDay: logDay, settings: settings, studentDoc: null, nowMillis: effectiveNow })) {
+    return { ok: true, status: 'skipped', reason: 'no_class', logDay: logDay };
+  }
+
+  let studentsDocs;
+  let attendanceDocs;
+  let notificationDocs;
+  try {
+    studentsDocs = queryFirestoreCollection('students', {
+      field: { fieldPath: 'approved' },
+      op: 'EQUAL',
+      value: { booleanValue: true }
+    }, accessToken);
+    attendanceDocs = queryFirestoreCollection('attendance', {
+      field: { fieldPath: 'logDay' },
+      op: 'EQUAL',
+      value: { integerValue: String(logDay) }
+    }, accessToken);
+    notificationDocs = queryFirestoreCollection('notifications', {
+      field: { fieldPath: 'logDay' },
+      op: 'EQUAL',
+      value: { integerValue: String(logDay) }
+    }, accessToken);
+  } catch (e) {
+    return { ok: false, status: 'error', reason: 'query_failed', logDay: logDay };
+  }
+
+  const dryRun = props.getProperty('EMAIL_DRY_RUN') === 'true';
+  const caches = { students: {}, attendance: {}, parents: {} };
+  const attendanceByStudent = {};
+  for (let i = 0; i < attendanceDocs.length; i++) {
+    const sid = getStringField(attendanceDocs[i], 'studentId');
+    if (sid) attendanceByStudent[sid] = true;
+  }
+  const statesById = {};
+  for (let i = 0; i < notificationDocs.length; i++) {
+    const nid = getDocIdFromName(notificationDocs[i].name);
+    if (nid) statesById[nid] = parseNotificationChannelState(notificationDocs[i]);
+  }
+
+  const stats = { ok: true, logDay: logDay, retried: 0, created: 0, handledExisting: 0, remaining: 0, timedOut: false };
+  let timedOut = false;
+
+  // Retry pass for today's notifications with failed/retrying channels.
+  const retryDocs = [];
+  for (let i = 0; i < notificationDocs.length; i++) {
+    const doc = notificationDocs[i];
+    const nid = getDocIdFromName(doc.name);
+    const state = statesById[nid];
+    if (state && (notificationEmailNeedsRetry(doc, state) || notificationPushNeedsRetry(state))) {
+      retryDocs.push({ id: nid, doc: doc });
+    }
+  }
+  for (let start = 0; start < retryDocs.length; start += ABSENT_BATCH_SIZE) {
+    if (Date.now() - startedAt >= ABSENT_RUN_BUDGET_MS) { timedOut = true; break; }
+    const end = Math.min(start + ABSENT_BATCH_SIZE, retryDocs.length);
+    for (let j = start; j < end; j++) {
+      if (Date.now() - startedAt >= ABSENT_RUN_BUDGET_MS) { timedOut = true; break; }
+      const item = retryDocs[j];
+      const result = processRetryNotification(
+        item.doc, item.id, accessToken, settings, effectiveNow, dryRun, caches
+      );
+      if (result.state) statesById[item.id] = result.state;
+      if (result.attempted) stats.retried++;
+    }
+    if (timedOut) break;
+  }
+
+  const eligible = [];
+  if (!timedOut) {
+    for (let i = 0; i < studentsDocs.length; i++) {
+      const doc = studentsDocs[i];
+      if (getBooleanField(doc, 'approved') !== true) continue;
+      const status = getStringField(doc, 'status');
+      if (status === 'withdrawn') continue;
+      const studentId = getStringField(doc, 'id') || getDocIdFromName(doc.name);
+      if (!studentId) continue;
+      if (attendanceByStudent[studentId]) continue;
+      if (isNoClassLogDayGS({
+        logDay: logDay,
+        settings: settings,
+        studentDoc: doc,
+        nowMillis: effectiveNow
+      })) continue;
+      eligible.push({ doc: doc, studentId: studentId });
+    }
+
+    for (let start = 0; start < eligible.length; start += ABSENT_BATCH_SIZE) {
+      if (Date.now() - startedAt >= ABSENT_RUN_BUDGET_MS) { timedOut = true; break; }
+      const end = Math.min(start + ABSENT_BATCH_SIZE, eligible.length);
+      for (let j = start; j < end; j++) {
+        if (Date.now() - startedAt >= ABSENT_RUN_BUDGET_MS) { timedOut = true; break; }
+        const item = eligible[j];
+        const notificationId = buildNotificationId(item.studentId, logDay, 'absent');
+        if (Object.prototype.hasOwnProperty.call(statesById, notificationId)) {
+          if (notificationStateHandled(statesById[notificationId])) {
+            stats.handledExisting++;
+          }
+          continue;
+        }
+        const result = createAbsentNotificationForStudent(
+          item.doc, item.studentId, logDay, accessToken,
+          settings, effectiveNow, dryRun, caches
+        );
+        if (result.state) statesById[notificationId] = result.state;
+        if (result.attempted) stats.created++;
+      }
+      if (timedOut) break;
+    }
+
+    // Count any eligible student whose notification is not fully handled/exhausted.
+    for (let i = 0; i < eligible.length; i++) {
+      const nid = buildNotificationId(eligible[i].studentId, logDay, 'absent');
+      if (!statesById[nid] || !notificationStateHandled(statesById[nid])) {
+        stats.remaining++;
+      }
+    }
+  } else {
+    stats.remaining = -1;
+  }
+
+  stats.timedOut = timedOut;
+  if (!timedOut && stats.remaining === 0) {
+    props.setProperty('ABSENT_DONE_LOGDAY', String(logDay));
+    stats.done = true;
+  } else {
+    stats.done = false;
+  }
+  stats.status = timedOut ? 'partial' : 'done';
+  return stats;
+}
+
+/**
+ * Install a single 15-minute time-driven trigger for absent notifications.
+ * Removes any existing sendAbsentNotifications triggers first.
+ * @return {Object}
+ */
+function installAbsentTrigger() {
+  removeAbsentTrigger();
+  ScriptApp.newTrigger('sendAbsentNotifications')
+    .timeBased()
+    .everyMinutes(15)
+    .create();
+  return { ok: true, handler: 'sendAbsentNotifications', everyMinutes: 15 };
+}
+
+/**
+ * Remove all time-driven sendAbsentNotifications triggers.
+ * @return {Object}
+ */
+function removeAbsentTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  let removed = 0;
+  for (let i = 0; i < triggers.length; i++) {
+    try {
+      if (triggers[i].getHandlerFunction() === 'sendAbsentNotifications') {
+        ScriptApp.deleteTrigger(triggers[i]);
+        removed++;
+      }
+    } catch (e) {
+      // Ignore triggers that cannot be inspected/removed.
+    }
+  }
+  return { ok: true, removed: removed };
 }
 
 /**

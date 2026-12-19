@@ -334,16 +334,29 @@ service cloud.firestore {
           'lastError',
           'updatedAt',
           'sentAt',
-          'channels'
+          'channels',
+          'pushAttempts',
+          'pushLastError'
         ])
         && request.resource.data.updatedAt == request.time
+        && (
+          !request.resource.data.keys().hasAny(['pushAttempts'])
+          || (request.resource.data.pushAttempts is int
+            && request.resource.data.pushAttempts >= 0
+            && request.resource.data.pushAttempts <= 5)
+        )
+        && (
+          !request.resource.data.keys().hasAny(['pushLastError'])
+          || (request.resource.data.pushLastError is string
+            && request.resource.data.pushLastError.size() <= 500)
+        )
         && (
           !request.resource.data.keys().hasAny(['channels'])
           || (
             request.resource.data.channels is map
             && request.resource.data.channels.keys().hasAll(['email', 'push'])
             && request.resource.data.channels.keys().hasOnly(['email', 'push'])
-            && request.resource.data.channels.push == 'pending'
+            && request.resource.data.channels.push in ['pending', 'sent', 'failed', 'retrying', 'skipped']
             && request.resource.data.channels.email in ['pending', 'sent', 'failed', 'retrying', 'skipped']
             && (
               request.resource.data.status in ['sent', 'failed', 'skipped']
