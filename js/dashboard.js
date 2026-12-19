@@ -8,7 +8,7 @@ import { initEmailSweeper, stopEmailSweeper, attendanceMap, notificationsMap, su
 import { maskEmail, maskPhone, setSchoolNameFromSettings } from "./site-config.js";
 import { downloadCsv } from "./csv.js";
 import { initSchoolSettings } from "./school-settings.js";
-import { isNoClassLogDay } from "./notification-events.js";
+import { isNoClassLogDay } from "./alert-events.js";
 
 const db = getFirestore(app);
 

@@ -5,7 +5,7 @@ import { initAuthGuard, getCurrentStaff, hidePageContent, showPageContent, signO
 import { requestEmail } from "./email.js";
 import { attendanceMap, initEmailSweeper, stopEmailSweeper, subscribeToMaps, getNotificationByAttendanceId } from "./email-sweeper.js";
 import { maskEmail, setSchoolNameFromSettings } from "./site-config.js";
-import { deriveScanNotification, isNoClassLogDay } from "./notification-events.js";
+import { deriveScanNotification, isNoClassLogDay } from "./alert-events.js";
 import { getSchoolSettings, initSchoolSettings } from "./school-settings.js";
 
 const db = getFirestore(app);

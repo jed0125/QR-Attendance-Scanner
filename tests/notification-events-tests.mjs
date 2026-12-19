@@ -1,5 +1,5 @@
 // tests/notification-events-tests.mjs
-// Pure unit tests for js/notification-events.js (Task A).
+// Pure unit tests for js/alert-events.js (Task A).
 // Run: node tests/notification-events-tests.mjs
 
 import {
@@ -15,7 +15,7 @@ import {
   isNoClassLogDay,
   deriveScanNotification,
   getParentTodayDisplay
-} from "../js/notification-events.js";
+} from "../js/alert-events.js";
 import {
   DEFAULT_SETTINGS,
   DAY_MS,

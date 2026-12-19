@@ -1229,7 +1229,7 @@ function isNoClassLogDayGS(params) {
 }
 
 /**
- * Derive event type for an attendance event (mirrors js/notification-events.js).
+ * Derive event type for an attendance event (mirrors js/alert-events.js).
  * @param {string} attendanceType - 'time_in' | 'time_out'
  * @param {number} createdAtMillis
  * @param {Object} settings

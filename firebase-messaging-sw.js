@@ -24,7 +24,7 @@ firebase.initializeApp({
 
 const messaging = firebase.messaging();
 
-const APP_SHELL_CACHE = "parent-portal-shell-v1";
+const APP_SHELL_CACHE = "parent-portal-shell-v2";
 const APP_SHELL_URLS = [
   "/parent.html",
   "/parent-login.html",
@@ -38,10 +38,11 @@ const APP_SHELL_URLS = [
   "/js/firebase-config.js",
   "/js/site-config.js",
   "/js/parent.js",
+  "/js/parent-profile.js",
   "/js/parent-login.js",
-  "/js/push-notifications.js",
+  "/js/device-alerts.js",
   "/js/school-calendar.js",
-  "/js/notification-events.js",
+  "/js/alert-events.js",
   "/js/auth-guard.js",
   "/js/nav.js",
   "/js/brand.js",

@@ -7,7 +7,7 @@
 import { needsEmail, getNotificationAttendanceId } from "./email-rules.js";
 import { requestEmail, flushOutbox } from "./email.js";
 import { todayLogDay } from "./school-calendar.js";
-import { isNoClassLogDay } from "./notification-events.js";
+import { isNoClassLogDay } from "./alert-events.js";
 import { getSchoolSettings } from "./school-settings.js";
 import {
   getFirestore,

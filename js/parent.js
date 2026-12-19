@@ -13,20 +13,13 @@ import {
   logDayFromMillis
 } from "./school-calendar.js";
 import { maskEmail, setSchoolNameFromSettings } from "./site-config.js";
-import {
-  updateManifestName,
-  getPushCapability,
-  enablePushDevice,
-  disablePushDevice,
-  refreshDeviceLastSeen,
-  ensureParentProfile
-} from "./push-notifications.js";
+import { ensureParentProfile } from "./parent-profile.js";
 import {
   DEFAULT_PARENT_PREFS,
   normalizeParentPrefs,
   NOTIFICATION_TYPE_LABELS,
   getParentTodayDisplay
-} from "./notification-events.js";
+} from "./alert-events.js";
 
 const auth = getAuth(app);
 const db = getFirestore(app);
@@ -84,8 +77,48 @@ let devicePushRegistered = false;
 let deferredInstallPrompt = null;
 let todayRefreshTimer = null;
 
+const DEVICE_ALERTS_BLOCKED_MESSAGE =
+  "Push notifications are blocked by your browser or ad blocker. Turn it off for this site to enable them.";
+let deviceAlertsModule = null;
+let deviceAlertsLoadError = null;
+let deviceAlertsLoadPromise = null;
+
+function loadDeviceAlertsModule() {
+  if (deviceAlertsModule) return Promise.resolve(deviceAlertsModule);
+  if (!deviceAlertsLoadPromise) {
+    deviceAlertsLoadPromise = (async () => {
+      try {
+        const module = await import("./device-alerts.js");
+        deviceAlertsModule = module;
+        return module;
+      } catch (error) {
+        deviceAlertsLoadError = error || new Error("device-alerts module failed to load");
+        deviceAlertsModule = null;
+        const code = (error && (error.code || error.name || error.message)) || "module_load_error";
+        console.warn(`Device alerts module blocked or unavailable (${code}):`, error);
+        return null;
+      }
+    })();
+  }
+  return deviceAlertsLoadPromise;
+}
+
+function markDeviceAlertsUnavailable() {
+  devicePushRegistered = false;
+  renderPreferences();
+  showPushMessage(DEVICE_ALERTS_BLOCKED_MESSAGE, true);
+}
+
 // Hide page content until auth resolves
 document.body.style.visibility = "hidden";
+
+// Start the optional device-alerts module load early. A blocked/failed load is
+// caught inside loadDeviceAlertsModule() and must never stop the portal.
+void loadDeviceAlertsModule().then((module) => {
+  if (!module) markDeviceAlertsUnavailable();
+}).catch((error) => {
+  console.warn("Device alerts UI update skipped:", error);
+});
 
 // Guard: wait for auth state
 onAuthStateChanged(auth, async (user) => {
@@ -186,8 +219,9 @@ function renderPreferences() {
     if (!key) return;
     if (key === "push") {
       // Reflect whether THIS device is registered, not the account-level pref.
-      input.checked = devicePushRegistered;
-      input.disabled = prefsSaving || pushBusy;
+      const alertsBlocked = Boolean(deviceAlertsLoadError);
+      input.checked = alertsBlocked ? false : devicePushRegistered;
+      input.disabled = prefsSaving || pushBusy || alertsBlocked;
       return;
     }
     input.checked = parentPrefs[key] === true;
@@ -243,14 +277,19 @@ async function handlePushToggleChange(event) {
   pushBusy = true;
   renderPreferences();
   try {
+    const alerts = await loadDeviceAlertsModule();
+    if (!alerts) {
+      markDeviceAlertsUnavailable();
+      return;
+    }
     if (wantEnable) {
-      const capability = getPushCapability();
+      const capability = alerts.getPushCapability();
       if (!capability.supported) {
         showPushMessage(pushErrorText(capability.message, capability.code), true);
         return;
       }
       showPushMessage("Enabling push notifications on this device…");
-      const result = await enablePushDevice({ uid: currentUser.uid, email: currentEmail });
+      const result = await alerts.enablePushDevice({ uid: currentUser.uid, email: currentEmail });
       if (!result.ok) {
         devicePushRegistered = false;
         showPushMessage(pushErrorText(result.message, result.code), true);
@@ -266,7 +305,7 @@ async function handlePushToggleChange(event) {
       showPushMessage("Push notifications enabled on this device.");
     } else {
       showPushMessage("Disabling push notifications on this device…");
-      const result = await disablePushDevice({ uid: currentUser.uid });
+      const result = await alerts.disablePushDevice({ uid: currentUser.uid });
       // This device is unregistered even if a cleanup step warned, so the
       // checkbox must never stay stuck in the checked state.
       devicePushRegistered = false;
@@ -300,12 +339,17 @@ async function handlePushToggleChange(event) {
 async function refreshPushState(user) {
   if (!user) return;
   try {
-    if (!getPushCapability().supported) {
+    const alerts = await loadDeviceAlertsModule();
+    if (!alerts) {
+      markDeviceAlertsUnavailable();
+      return;
+    }
+    if (!alerts.getPushCapability().supported) {
       devicePushRegistered = false;
       renderPreferences();
       return;
     }
-    const result = await refreshDeviceLastSeen({ uid: user.uid });
+    const result = await alerts.refreshDeviceLastSeen({ uid: user.uid });
     devicePushRegistered = Boolean(result && result.registered);
     renderPreferences();
     if (!devicePushRegistered && result && result.code === "permission_denied" && parentPrefs.push === true) {
@@ -400,6 +444,16 @@ function startTodayRefreshTimer() {
   }, 60_000);
 }
 
+async function updateManifestNameIfAvailable(schoolName) {
+  const alerts = await loadDeviceAlertsModule();
+  if (!alerts || typeof alerts.updateManifestName !== "function") return;
+  try {
+    await alerts.updateManifestName(schoolName);
+  } catch (error) {
+    console.warn("Manifest name update skipped:", error);
+  }
+}
+
 // Load school settings
 async function loadSettings() {
   try {
@@ -415,7 +469,7 @@ async function loadSettings() {
     settings = { ...DEFAULT_SETTINGS };
   }
   setSchoolNameFromSettings(settings);
-  void updateManifestName(settings.schoolName);
+  void updateManifestNameIfAvailable(settings.schoolName);
 }
 
 // Load approved children for this guardian

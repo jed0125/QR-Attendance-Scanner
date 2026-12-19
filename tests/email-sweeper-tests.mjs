@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { needsEmail, getNotificationAttendanceId } from "../js/email-rules.js";
-import { isNoClassLogDay } from "../js/notification-events.js";
+import { isNoClassLogDay } from "../js/alert-events.js";
 import { todayLogDay } from "../js/school-calendar.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
