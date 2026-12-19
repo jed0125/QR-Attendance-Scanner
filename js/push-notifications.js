@@ -19,6 +19,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
 import { db, firebaseConfig } from "./firebase-config.js";
 import { FCM_VAPID_KEY, isFcmVapidKeyConfigured, SCHOOL_NAME } from "./site-config.js";
+import { DEFAULT_PARENT_PREFS, normalizeParentPrefs } from "./notification-events.js";
 
 const SW_PATH = "/firebase-messaging-sw.js";
 const SW_SCOPE = "/";
@@ -155,6 +156,86 @@ function forgetDeviceId(uid) {
   }
 }
 
+function getErrorCode(error, fallback = "error") {
+  return (error && (error.code || error.name)) || fallback;
+}
+
+/**
+ * Ensure parents/{uid} exists before enabling push or saving preferences.
+ * Rules require this parent document before device writes and include:
+ *   - email == request.auth.token.email.lower()
+ *   - prefs with every boolean key
+ *   - createdAt/updatedAt == request.time (server timestamps)
+ *
+ * On older rules a get of a missing document is denied because the rule reads
+ * resource.data on a null resource, so a permission-denied read falls through
+ * to the create attempt instead of giving up.
+ *
+ * @param {{uid: string, email?: string}} params
+ * @returns {Promise<{ok: boolean, created?: boolean, prefs?: Object, code?: string, message?: string}>}
+ */
+export async function ensureParentProfile({ uid, email } = {}) {
+  if (!uid) {
+    return { ok: false, code: "no_uid", message: "You must be signed in to set up your parent profile." };
+  }
+  const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+  if (!normalizedEmail) {
+    return { ok: false, code: "no_email", message: "Your account is missing an email address." };
+  }
+
+  const parentRef = doc(db, "parents", uid);
+  let readWasDenied = false;
+  try {
+    const snap = await getDoc(parentRef);
+    if (snap.exists()) {
+      return { ok: true, created: false, prefs: normalizeParentPrefs(snap.data().prefs) };
+    }
+  } catch (error) {
+    const code = getErrorCode(error, "read_failed");
+    if (code !== "permission-denied") {
+      console.error(`Parent profile read failed (${code}):`, error);
+      return {
+        ok: false,
+        code,
+        message: "Could not load your parent profile. Please check your connection and try again."
+      };
+    }
+    readWasDenied = true;
+    console.warn("Parent profile read denied; attempting create:", error);
+  }
+
+  const initialPrefs = { ...DEFAULT_PARENT_PREFS };
+  try {
+    await setDoc(parentRef, {
+      email: normalizedEmail,
+      prefs: initialPrefs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+    return { ok: true, created: true, prefs: initialPrefs };
+  } catch (error) {
+    const code = getErrorCode(error, "create_failed");
+    // A concurrent tab or an existing document (read denied) may have won the
+    // race. Try reading it back so we return the stored preferences.
+    if (readWasDenied || code === "permission-denied" || code === "already-exists") {
+      try {
+        const snap = await getDoc(parentRef);
+        if (snap.exists()) {
+          return { ok: true, created: false, prefs: normalizeParentPrefs(snap.data().prefs) };
+        }
+      } catch (readBackError) {
+        // Fall through to the original error.
+      }
+    }
+    console.error(`Parent profile create failed (${code}):`, error);
+    return {
+      ok: false,
+      code,
+      message: `Could not create your parent profile (${code}). Please sign out and sign in again, or contact the school.`
+    };
+  }
+}
+
 function getCompatMessaging() {
   if (typeof window === "undefined") return null;
   const fb = window.firebase;
@@ -197,10 +278,10 @@ function describePushError(error) {
 /**
  * Enable push on this device: request permission (must be called from a click),
  * get the FCM token, and store parents/{uid}/devices/{sha256(token)}.
- * @param {{uid: string, userAgent?: string}} params
+ * @param {{uid: string, email?: string, userAgent?: string}} params
  * @returns {Promise<{ok: boolean, deviceId?: string, token?: string, code?: string, message?: string}>}
  */
-export async function enablePushDevice({ uid, userAgent } = {}) {
+export async function enablePushDevice({ uid, email, userAgent } = {}) {
   if (!uid) return { ok: false, message: "You must be signed in to enable push notifications." };
 
   const capability = getPushCapability();
@@ -222,6 +303,17 @@ export async function enablePushDevice({ uid, userAgent } = {}) {
       message: permission === "denied"
         ? "Notifications are blocked for this site. Open your browser's site settings, allow notifications, then try again."
         : "Notification permission was not granted. Tap the push toggle again and choose Allow."
+    };
+  }
+
+  // Rules require parents/{uid} before any device write. Permission is requested
+  // above so the user gesture is not lost while we create the parent document.
+  const profile = await ensureParentProfile({ uid, email });
+  if (!profile.ok) {
+    return {
+      ok: false,
+      code: profile.code || "parent_profile_failed",
+      message: profile.message || `Could not create your parent profile (${profile.code || "unknown"}).`
     };
   }
 
@@ -275,95 +367,180 @@ export async function enablePushDevice({ uid, userAgent } = {}) {
 }
 
 /**
- * Disable push on this device: delete this device's document and report how
- * many registered devices remain (prefs.push is only set false when none remain).
+ * Disable push on this device. Every step is best-effort so the toggle can
+ * never get stuck: token lookup, each device-document delete, the local token
+ * delete, and the remaining-device query are wrapped separately. A missing
+ * token, missing document, or not-found counts as success.
  * @param {{uid: string}} params
- * @returns {Promise<{ok: boolean, remainingDevices?: number, message?: string}>}
+ * @returns {Promise<{ok: boolean, remainingDevices?: number|null, code?: string, warning?: string, message?: string}>}
  */
 export async function disablePushDevice({ uid } = {}) {
-  if (!uid) return { ok: false, message: "You must be signed in to change push notifications." };
+  if (!uid) {
+    return { ok: false, code: "no_uid", message: "You must be signed in to change push notifications." };
+  }
 
+  const idsToDelete = new Set();
+  const warnings = [];
+
+  // 1. Resolve the current FCM token. Permission may have been revoked, so any
+  //    failure here is non-fatal.
+  let messaging = null;
   try {
-    const idsToDelete = new Set();
-    const rememberedId = readRememberedDeviceId(uid);
-    if (rememberedId) idsToDelete.add(rememberedId);
+    messaging = getCompatMessaging();
+    const registration = typeof navigator !== "undefined" && "serviceWorker" in navigator
+      ? await navigator.serviceWorker.getRegistration(SW_SCOPE)
+      : null;
+    if (messaging && registration && isFcmVapidKeyConfigured()) {
+      const token = await messaging.getToken({
+        vapidKey: FCM_VAPID_KEY.trim(),
+        serviceWorkerRegistration: registration
+      });
+      if (token) idsToDelete.add(await sha256Hex(token));
+    }
+  } catch (error) {
+    const code = getErrorCode(error, "token_error");
+    console.warn(`Could not resolve current push token while disabling (${code}):`, error);
+  }
 
-    let messaging = null;
+  // 2. Always include the locally remembered device id, if any.
+  const rememberedId = readRememberedDeviceId(uid);
+  if (rememberedId) idsToDelete.add(rememberedId);
+
+  // 3. Delete each device document independently. deleteDoc() is a no-op for a
+  //    missing document, so not-found is success.
+  for (const deviceId of idsToDelete) {
     try {
-      messaging = getCompatMessaging();
-      const registration = typeof navigator !== "undefined" && "serviceWorker" in navigator
-        ? await navigator.serviceWorker.getRegistration(SW_SCOPE)
-        : null;
-      if (messaging && registration && isFcmVapidKeyConfigured()) {
-        const token = await messaging.getToken({
-          vapidKey: FCM_VAPID_KEY.trim(),
-          serviceWorkerRegistration: registration
-        });
-        if (token) idsToDelete.add(await sha256Hex(token));
+      await deleteDoc(doc(db, "parents", uid, "devices", deviceId));
+    } catch (error) {
+      const code = getErrorCode(error, "delete_failed");
+      if (code !== "not-found") {
+        warnings.push(`device ${String(deviceId).slice(0, 8)} (${code})`);
+        console.warn(`Could not delete push device document (${code}):`, error);
+      }
+    }
+  }
+
+  // 4. Delete the local FCM token. Non-fatal.
+  if (messaging) {
+    try {
+      await messaging.deleteToken();
+    } catch (error) {
+      const code = getErrorCode(error, "delete_token_failed");
+      console.warn(`Could not delete local push token (${code}):`, error);
+    }
+  }
+  forgetDeviceId(uid);
+
+  // 5. Count remaining devices. If this fails (for example the parent document
+  //    is missing) report null so the caller keeps the account preference.
+  let remainingDevices = null;
+  try {
+    const remaining = await getDocs(collection(db, "parents", uid, "devices"));
+    remainingDevices = remaining.size;
+  } catch (error) {
+    const code = getErrorCode(error, "list_failed");
+    warnings.push(`device list (${code})`);
+    console.warn(`Could not list remaining push devices (${code}):`, error);
+  }
+
+  return {
+    ok: true,
+    remainingDevices,
+    code: warnings.length ? "partial" : "ok",
+    warning: warnings.length ? `Some cleanup steps failed: ${warnings.join(", ")}.` : ""
+  };
+}
+
+/**
+ * Whether this device is registered for push. Registered means notification
+ * permission is granted and a device document exists for this device's token,
+ * or a stored local device id points at an existing document. prefs.push is an
+ * account-level preference and is deliberately not used here.
+ * @param {{uid: string}} params
+ * @returns {Promise<{registered: boolean, code: string, deviceId?: string}>}
+ */
+export async function getDeviceRegistrationState({ uid } = {}) {
+  if (!uid) return { registered: false, code: "no_uid" };
+  if (typeof Notification === "undefined") return { registered: false, code: "unsupported" };
+  if (Notification.permission !== "granted") {
+    return {
+      registered: false,
+      code: Notification.permission === "denied" ? "permission_denied" : "permission_default"
+    };
+  }
+  if (!getPushCapability().supported) return { registered: false, code: "unsupported" };
+
+  const rememberedId = readRememberedDeviceId(uid);
+  let deviceId = null;
+  let tokenError = null;
+  try {
+    const registration = await navigator.serviceWorker.getRegistration(SW_SCOPE);
+    if (!registration) return { registered: false, code: "no_worker" };
+    const messaging = getCompatMessaging();
+    if (!messaging) return { registered: false, code: "messaging_unavailable" };
+    const token = await messaging.getToken({
+      vapidKey: FCM_VAPID_KEY.trim(),
+      serviceWorkerRegistration: registration
+    });
+    if (token) deviceId = await sha256Hex(token);
+  } catch (error) {
+    tokenError = error;
+    console.warn(`Could not resolve push token while checking registration (${getErrorCode(error)}):`, error);
+  }
+
+  const candidates = [];
+  if (deviceId) candidates.push(deviceId);
+  if (rememberedId && rememberedId !== deviceId) candidates.push(rememberedId);
+
+  for (const candidate of candidates) {
+    try {
+      const snapshot = await getDoc(doc(db, "parents", uid, "devices", candidate));
+      if (snapshot.exists()) {
+        rememberDeviceId(uid, candidate);
+        return { registered: true, code: "registered", deviceId: candidate };
       }
     } catch (error) {
-      // Permission may have been revoked; fall back to the remembered device ID.
-      console.warn("Could not resolve current push token while disabling:", error);
-    }
-
-    for (const deviceId of idsToDelete) {
-      await deleteDoc(doc(db, "parents", uid, "devices", deviceId));
-    }
-
-    if (messaging) {
-      try {
-        await messaging.deleteToken();
-      } catch (error) {
-        console.warn("Could not delete local push token:", error);
+      const code = getErrorCode(error, "read_failed");
+      console.warn(`Could not read push device document (${code}):`, error);
+      // Trust a stored local flag when the document cannot be read.
+      if (rememberedId) {
+        return { registered: true, code: "local_flag", deviceId: rememberedId };
       }
+      return { registered: false, code };
     }
-    forgetDeviceId(uid);
-
-    const remaining = await getDocs(collection(db, "parents", uid, "devices"));
-    return { ok: true, remainingDevices: remaining.size };
-  } catch (error) {
-    console.error("Disable push failed:", error);
-    return { ok: false, message: "Unable to turn off push notifications right now. Please try again." };
   }
+
+  // The documents were readable and none matched; clear a stale local flag.
+  if (rememberedId && !tokenError) forgetDeviceId(uid);
+  return {
+    registered: false,
+    code: deviceId ? "not_registered" : (tokenError ? getErrorCode(tokenError, "token_error") : "no_token")
+  };
 }
 
 /**
  * Refresh lastSeen for this device's document on portal load, if this device is
  * registered and notification permission is still granted.
  * @param {{uid: string}} params
- * @returns {Promise<{ok: boolean, code?: string}>}
+ * @returns {Promise<{ok: boolean, registered: boolean, code?: string, deviceId?: string}>}
  */
 export async function refreshDeviceLastSeen({ uid } = {}) {
-  if (!uid) return { ok: false, code: "no_uid" };
-  const capability = getPushCapability();
-  if (!capability.supported) return { ok: false, code: capability.code };
-  if (typeof Notification === "undefined") return { ok: false, code: "unsupported" };
-  if (Notification.permission !== "granted") {
-    return { ok: false, code: Notification.permission === "denied" ? "permission_denied" : "permission_default" };
+  if (!uid) return { ok: false, registered: false, code: "no_uid" };
+
+  const state = await getDeviceRegistrationState({ uid });
+  if (!state.registered || !state.deviceId) {
+    return { ok: false, registered: false, code: state.code };
   }
 
   try {
-    const registration = await navigator.serviceWorker.getRegistration(SW_SCOPE);
-    if (!registration) return { ok: false, code: "no_worker" };
-    const messaging = getCompatMessaging();
-    if (!messaging) return { ok: false, code: "messaging_unavailable" };
-    const token = await messaging.getToken({
-      vapidKey: FCM_VAPID_KEY.trim(),
-      serviceWorkerRegistration: registration
+    await updateDoc(doc(db, "parents", uid, "devices", state.deviceId), {
+      lastSeen: serverTimestamp()
     });
-    if (!token) return { ok: false, code: "no_token" };
-
-    const deviceId = await sha256Hex(token);
-    const deviceRef = doc(db, "parents", uid, "devices", deviceId);
-    const snapshot = await getDoc(deviceRef);
-    if (!snapshot.exists()) return { ok: false, code: "not_registered" };
-
-    await updateDoc(deviceRef, { lastSeen: serverTimestamp() });
-    rememberDeviceId(uid, deviceId);
-    return { ok: true };
+    return { ok: true, registered: true, code: "ok", deviceId: state.deviceId };
   } catch (error) {
-    console.warn("Push lastSeen refresh skipped:", error);
-    return { ok: false, code: (error && error.code) || "error" };
+    const code = getErrorCode(error, "error");
+    console.warn(`Push lastSeen refresh skipped (${code}):`, error);
+    return { ok: false, registered: true, code, deviceId: state.deviceId };
   }
 }
 

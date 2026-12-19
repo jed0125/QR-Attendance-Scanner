@@ -18,7 +18,8 @@ import {
   getPushCapability,
   enablePushDevice,
   disablePushDevice,
-  refreshDeviceLastSeen
+  refreshDeviceLastSeen,
+  ensureParentProfile
 } from "./push-notifications.js";
 import {
   DEFAULT_PARENT_PREFS,
@@ -79,6 +80,7 @@ let parentDocRef = null;
 let parentPrefs = { ...DEFAULT_PARENT_PREFS };
 let prefsSaving = false;
 let pushBusy = false;
+let devicePushRegistered = false;
 let deferredInstallPrompt = null;
 let todayRefreshTimer = null;
 
@@ -157,31 +159,25 @@ window.addEventListener("pagehide", () => {
 // Create parents/{uid} on first parent login and load saved preferences.
 async function ensureParentDocument(user) {
   parentDocRef = doc(db, "parents", user.uid);
-  let prefs = { ...DEFAULT_PARENT_PREFS };
-  try {
-    const snap = await getDoc(parentDocRef);
-    if (snap.exists()) {
-      prefs = normalizeParentPrefs(snap.data().prefs);
-    } else {
-      await setDoc(parentDocRef, {
-        email: currentEmail,
-        prefs: { ...DEFAULT_PARENT_PREFS },
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
-    }
-  } catch (error) {
-    console.error("Unable to initialize parent preferences document:", error);
-    try {
-      const retrySnap = await getDoc(parentDocRef);
-      if (retrySnap.exists()) {
-        prefs = normalizeParentPrefs(retrySnap.data().prefs);
-      }
-    } catch (retryError) {
-      console.error("Unable to load parent preferences:", retryError);
-    }
+  const result = await ensureParentProfile({ uid: user.uid, email: currentEmail });
+  if (result.ok) {
+    parentPrefs = normalizeParentPrefs(result.prefs);
+    return result;
   }
-  parentPrefs = prefs;
+
+  parentPrefs = { ...DEFAULT_PARENT_PREFS };
+  const code = result.code || "unknown";
+  console.error(`Unable to initialize parent profile (${code}):`, result.message);
+  showPushMessage(
+    `Could not create your parent profile (${code}). Push alerts are unavailable until this is fixed.`,
+    true
+  );
+  return result;
+}
+
+function pushErrorText(message, code) {
+  const base = message || "Push notifications could not be updated. Please try again.";
+  return code ? `${base} (${code})` : base;
 }
 
 function renderPreferences() {
@@ -189,7 +185,8 @@ function renderPreferences() {
     const key = input.dataset.pref;
     if (!key) return;
     if (key === "push") {
-      input.checked = parentPrefs.push === true;
+      // Reflect whether THIS device is registered, not the account-level pref.
+      input.checked = devicePushRegistered;
       input.disabled = prefsSaving || pushBusy;
       return;
     }
@@ -217,7 +214,7 @@ function showPushMessage(message, isError = false) {
 }
 
 async function saveParentPrefs(nextPrefs) {
-  if (!parentDocRef) return { ok: false };
+  if (!parentDocRef) return { ok: false, code: "no_parent_doc" };
   const previous = parentPrefs;
   parentPrefs = normalizeParentPrefs(nextPrefs);
   renderPreferences();
@@ -228,10 +225,11 @@ async function saveParentPrefs(nextPrefs) {
     }, { merge: true });
     return { ok: true };
   } catch (error) {
-    console.error("Unable to save parent preferences:", error);
+    const code = (error && (error.code || error.name)) || "save_failed";
+    console.error(`Unable to save parent preferences (${code}):`, error);
     parentPrefs = previous;
     renderPreferences();
-    return { ok: false };
+    return { ok: false, code };
   }
 }
 
@@ -248,35 +246,48 @@ async function handlePushToggleChange(event) {
     if (wantEnable) {
       const capability = getPushCapability();
       if (!capability.supported) {
-        showPushMessage(capability.message, true);
+        showPushMessage(pushErrorText(capability.message, capability.code), true);
         return;
       }
       showPushMessage("Enabling push notifications on this device…");
-      const result = await enablePushDevice({ uid: currentUser.uid });
+      const result = await enablePushDevice({ uid: currentUser.uid, email: currentEmail });
       if (!result.ok) {
-        showPushMessage(result.message || "Unable to enable push notifications.", true);
+        devicePushRegistered = false;
+        showPushMessage(pushErrorText(result.message, result.code), true);
         return;
       }
+      devicePushRegistered = true;
+      renderPreferences();
       const saved = await saveParentPrefs({ ...parentPrefs, push: true });
       if (!saved.ok) {
-        showPushMessage("This device was registered, but your preference could not be saved. Please try again.", true);
+        showPushMessage(pushErrorText("This device was registered, but your account preference could not be saved.", saved.code), true);
         return;
       }
       showPushMessage("Push notifications enabled on this device.");
     } else {
       showPushMessage("Disabling push notifications on this device…");
       const result = await disablePushDevice({ uid: currentUser.uid });
+      // This device is unregistered even if a cleanup step warned, so the
+      // checkbox must never stay stuck in the checked state.
+      devicePushRegistered = false;
+      renderPreferences();
       if (!result.ok) {
-        showPushMessage(result.message || "Unable to disable push notifications.", true);
+        showPushMessage(pushErrorText(result.message, result.code), true);
         return;
       }
-      const hasOtherDevices = result.remainingDevices > 0;
-      const saved = await saveParentPrefs({ ...parentPrefs, push: hasOtherDevices });
+      const nextPushPref = result.remainingDevices === null
+        ? parentPrefs.push === true
+        : result.remainingDevices > 0;
+      const saved = await saveParentPrefs({ ...parentPrefs, push: nextPushPref });
       if (!saved.ok) {
-        showPushMessage("This device was removed, but your preference could not be saved. Please try again.", true);
+        showPushMessage(pushErrorText("This device was removed, but your account preference could not be saved.", saved.code), true);
         return;
       }
-      showPushMessage(hasOtherDevices
+      if (result.warning) {
+        showPushMessage(`Push notifications disabled on this device. ${result.warning}`, true);
+        return;
+      }
+      showPushMessage(result.remainingDevices > 0
         ? "Push notifications disabled on this device. Other devices are still registered."
         : "Push notifications disabled on this device.");
     }
@@ -289,13 +300,20 @@ async function handlePushToggleChange(event) {
 async function refreshPushState(user) {
   if (!user) return;
   try {
-    if (!getPushCapability().supported) return;
+    if (!getPushCapability().supported) {
+      devicePushRegistered = false;
+      renderPreferences();
+      return;
+    }
     const result = await refreshDeviceLastSeen({ uid: user.uid });
-    if (result && result.code === "permission_denied" && parentPrefs.push === true) {
+    devicePushRegistered = Boolean(result && result.registered);
+    renderPreferences();
+    if (!devicePushRegistered && result && result.code === "permission_denied" && parentPrefs.push === true) {
       showPushMessage("Notifications are blocked for this site in your browser settings. Allow notifications so this device can receive push alerts.", true);
     }
   } catch (error) {
-    console.warn("Push state refresh skipped:", error);
+    const code = (error && (error.code || error.name)) || "error";
+    console.warn(`Push state refresh skipped (${code}):`, error);
   }
 }
 

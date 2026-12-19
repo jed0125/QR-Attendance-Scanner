@@ -394,10 +394,14 @@ service cloud.firestore {
     // document; staff may read/list for notification sending. All preference
     // values must be booleans.
     match /parents/{uid} {
+      // A missing document has a null resource, so allow the owner to read it
+      // before it exists. Without this, getDoc() on first login is denied and
+      // the client can never create parents/{uid}.
       allow get: if isStaff()
         || (isParent()
           && request.auth.uid == uid
-          && resource.data.email == request.auth.token.email.lower());
+          && (resource == null
+            || resource.data.email == request.auth.token.email.lower()));
 
       // Staff need list access for the email worker's guardianEmail lookup.
       allow list: if isStaff();

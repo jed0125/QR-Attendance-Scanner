@@ -577,6 +577,13 @@ try {
     "parent create rejects prefs missing earlyDeparture"
   );
 
+  // Reading a missing own parents doc must be allowed (null resource) so the
+  // portal can detect first login and create it.
+  await expectSucceeds(
+    getDoc(doc(parentD, "parents", "parent-d")),
+    "parent can read own missing parents doc"
+  );
+
   // Updating own prefs with all booleans succeeds
   await expectSucceeds(
     updateDoc(doc(parentC, "parents", "parent-c"), {

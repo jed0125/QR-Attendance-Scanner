@@ -2549,3 +2549,23 @@ function jsonResponse(data, statusCode) {
   output.setMimeType(ContentService.MimeType.JSON);
   return output;
 }
+
+function checkFcmSetup() {
+  const sa = getServiceAccountConfig();
+  console.log('service account parsed: ' + !!sa);
+  if (sa) {
+    console.log('client_email: ' + sa.client_email);
+    console.log('project_id: ' + sa.project_id);
+    try {
+      getServiceAccountAccessToken();
+      console.log('token request: OK');
+    } catch (e) {
+      console.log('token request failed: ' + e.message);
+    }
+  } else {
+    const raw = PropertiesService.getScriptProperties().getProperty('FCM_SERVICE_ACCOUNT');
+    console.log('property exists: ' + !!raw);
+    console.log('property length: ' + (raw ? raw.length : 0));
+    console.log('starts with {: ' + (raw ? raw.trim().charAt(0) === '{' : false));
+  }
+}
