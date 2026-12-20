@@ -27,6 +27,8 @@ import {
   collection,
   query,
   where,
+  orderBy,
+  limit,
   getDocs,
   serverTimestamp
 } from "firebase/firestore";
@@ -100,6 +102,11 @@ try {
     await setDoc(doc(db, "staff", "staff-1"), {
       name: "Teacher One",
       role: "admin"
+    });
+
+    await setDoc(doc(db, "staff", "staff-2"), {
+      name: "Teacher Two",
+      role: "teacher"
     });
 
     await setDoc(doc(db, "settings", "school"), {
@@ -225,6 +232,16 @@ try {
   const staff = testEnv.authenticatedContext("staff-1", {
     email: "staff@example.com",
     email_verified: true
+  }).firestore();
+
+  const teacher = testEnv.authenticatedContext("staff-2", {
+    email: "teacher@example.com",
+    email_verified: true
+  }).firestore();
+
+  const unverifiedReader = testEnv.authenticatedContext("parent-post-unverified", {
+    email: "unverified@example.com",
+    email_verified: false
   }).firestore();
 
   const parentC = testEnv.authenticatedContext("parent-c", {
@@ -722,6 +739,141 @@ try {
   await expectFails(
     setDoc(doc(parentA, "staff", "staff-1"), { role: "admin" }),
     "parent cannot create staff doc"
+  );
+
+  // --- School announcements (posts) rules ---
+  const postCounts = {
+    pushSent: 0,
+    pushFailed: 0,
+    emailSent: 0,
+    emailFailed: 0,
+    recipients: 0
+  };
+  const validPost = {
+    title: "School closed",
+    body: "Classes are suspended tomorrow due to heavy rain.",
+    audience: { type: "all", grade: "", section: "" },
+    sendEmail: false,
+    createdBy: "staff-1",
+    createdAt: serverTimestamp(),
+    status: "sending",
+    counts: postCounts,
+    completedAt: null
+  };
+
+  // Admin staff can create a valid announcement in initial sending state.
+  await expectSucceeds(
+    setDoc(doc(staff, "posts", "post-1"), validPost),
+    "admin staff can create valid post"
+  );
+
+  // Any verified-email parent and staff can read/list posts with the portal query.
+  await expectSucceeds(
+    getDoc(doc(parentA, "posts", "post-1")),
+    "verified parent can get post"
+  );
+  await expectSucceeds(
+    getDocs(query(collection(parentA, "posts"), orderBy("createdAt", "desc"), limit(30))),
+    "verified parent can list posts ordered by createdAt desc limit 30"
+  );
+  await expectSucceeds(
+    getDoc(doc(teacher, "posts", "post-1")),
+    "staff can get post"
+  );
+  await expectSucceeds(
+    getDocs(query(collection(teacher, "posts"), orderBy("createdAt", "desc"), limit(30))),
+    "staff can list posts ordered by createdAt desc limit 30"
+  );
+  await expectFails(
+    getDoc(doc(unverifiedReader, "posts", "post-1")),
+    "unverified parent cannot read post"
+  );
+
+  // Parents and teachers cannot create; admin cannot create invalid posts.
+  await expectFails(
+    setDoc(doc(parentA, "posts", "post-parent"), { ...validPost, createdBy: "parent-a" }),
+    "parent cannot create post"
+  );
+  await expectFails(
+    setDoc(doc(teacher, "posts", "post-teacher"), { ...validPost, createdBy: "staff-2" }),
+    "non-admin staff cannot create post"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-no-title"), { ...validPost, title: "" }),
+    "post create rejects empty title"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-long-title"), { ...validPost, title: "x".repeat(101) }),
+    "post create rejects title over 100 chars"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-long-body"), { ...validPost, body: "x".repeat(1001) }),
+    "post create rejects body over 1000 chars"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-audience"), {
+      ...validPost,
+      audience: { type: "grade", grade: "", section: "" }
+    }),
+    "post create rejects grade audience without grade"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-audience-type"), {
+      ...validPost,
+      audience: { type: "class", grade: "Grade 7", section: "" }
+    }),
+    "post create rejects unknown audience type"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-email"), { ...validPost, sendEmail: "no" }),
+    "post create rejects non-boolean sendEmail"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-created-by"), { ...validPost, createdBy: "staff-2" }),
+    "post create rejects createdBy mismatch"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-status"), { ...validPost, status: "sent" }),
+    "post create rejects non-sending initial status"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-extra-field"), {
+      ...validPost,
+      studentNames: ["Student Alpha"]
+    }),
+    "post create rejects unknown/personal-data field"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-bad-counts"), {
+      ...validPost,
+      counts: { ...postCounts, pushSent: -1 }
+    }),
+    "post create rejects negative counts"
+  );
+  await expectFails(
+    setDoc(doc(staff, "posts", "post-done"), {
+      ...validPost,
+      completedAt: new Date()
+    }),
+    "post create rejects non-null completedAt"
+  );
+
+  // Posts are undeletable and unmodifiable by clients, including admin staff.
+  await expectFails(
+    updateDoc(doc(staff, "posts", "post-1"), { title: "Edited by client" }),
+    "admin staff cannot update post"
+  );
+  await expectFails(
+    updateDoc(doc(parentA, "posts", "post-1"), { title: "Edited by parent" }),
+    "parent cannot update post"
+  );
+  await expectFails(
+    deleteDoc(doc(staff, "posts", "post-1")),
+    "admin staff cannot delete post"
+  );
+  await expectFails(
+    deleteDoc(doc(parentA, "posts", "post-1")),
+    "parent cannot delete post"
   );
 } finally {
   await testEnv.cleanup();

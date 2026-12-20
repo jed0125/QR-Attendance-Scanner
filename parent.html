@@ -53,6 +53,7 @@
         <button role="tab" id="tab-history" class="tab-button" aria-selected="false" aria-controls="panel-history" data-tab="history">History</button>
         <button role="tab" id="tab-summary" class="tab-button" aria-selected="false" aria-controls="panel-summary" data-tab="summary">Summary</button>
         <button role="tab" id="tab-notifications" class="tab-button" aria-selected="false" aria-controls="panel-notifications" data-tab="notifications">Notifications</button>
+        <button role="tab" id="tab-announcements" class="tab-button" aria-selected="false" aria-controls="panel-announcements" data-tab="announcements">Announcements<span class="tab-unread-badge" id="posts-unread-badge" hidden></span></button>
         <button role="tab" id="tab-preferences" class="tab-button" aria-selected="false" aria-controls="panel-preferences" data-tab="preferences">Preferences</button>
       </div>
 
@@ -113,6 +114,16 @@
           <!-- Notification rows inserted by JavaScript -->
         </div>
         <p class="empty-state card" id="notification-empty" hidden>No notifications for this child yet.</p>
+      </section>
+
+      <!-- Announcements Panel -->
+      <section class="tab-panel parent-panel" id="panel-announcements" role="tabpanel" aria-labelledby="tab-announcements" hidden>
+        <h2 class="visually-hidden">School announcements</h2>
+        <p class="parent-prefs-intro">Latest 30 school announcements for your children, newest first.</p>
+        <div class="parent-post-list" id="posts-list">
+          <!-- School posts inserted by JavaScript -->
+        </div>
+        <p class="empty-state card" id="posts-empty" hidden>No announcements for your children yet.</p>
       </section>
 
       <!-- Preferences Panel -->

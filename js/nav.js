@@ -12,6 +12,7 @@ export const NAV_LINKS = [
   { href: "approvals.html", label: "Approvals", isAdminOnly: false },
   { href: "students.html", label: "Students", isAdminOnly: false },
   { href: "reports.html", label: "Reports", isAdminOnly: false },
+  { href: "posts.html", label: "Announcements", isAdminOnly: true },
   { href: "settings.html", label: "Settings", isAdminOnly: true },
   { href: "backup.html", label: "Backup", isAdminOnly: true }
 ];

@@ -389,6 +389,93 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Posts collection — school announcements (Task D)
+    // Doc fields: title, body, audience {type, grade, section}, sendEmail,
+    // createdBy, createdAt, status (sending|sent|failed), counts, completedAt.
+    // No student data is stored in posts.
+    // Any verified-email parent or staff member may read/list.
+    // Only admin staff may create, and only in the initial 'sending' state.
+    // Clients can never update or delete delivery fields; the Apps Script
+    // service account updates them (it bypasses rules).
+    match /posts/{postId} {
+      allow get, list: if isStaff() || isParent();
+
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasAll([
+          'title',
+          'body',
+          'audience',
+          'sendEmail',
+          'createdBy',
+          'createdAt',
+          'status'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'title',
+          'body',
+          'audience',
+          'sendEmail',
+          'createdBy',
+          'createdAt',
+          'status',
+          'counts',
+          'completedAt'
+        ])
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 1
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.body is string
+        && request.resource.data.body.size() >= 1
+        && request.resource.data.body.size() <= 1000
+        && request.resource.data.audience is map
+        && request.resource.data.audience.keys().hasAll(['type', 'grade', 'section'])
+        && request.resource.data.audience.keys().hasOnly(['type', 'grade', 'section'])
+        && request.resource.data.audience.type in ['all', 'grade', 'section']
+        && request.resource.data.audience.grade is string
+        && request.resource.data.audience.grade.size() <= 40
+        && request.resource.data.audience.section is string
+        && request.resource.data.audience.section.size() <= 40
+        && (request.resource.data.audience.type != 'grade'
+          || request.resource.data.audience.grade.size() >= 1)
+        && (request.resource.data.audience.type != 'section'
+          || (request.resource.data.audience.grade.size() >= 1
+            && request.resource.data.audience.section.size() >= 1))
+        && request.resource.data.sendEmail is bool
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.status == 'sending'
+        && (!request.resource.data.keys().hasAny(['counts'])
+          || (request.resource.data.counts is map
+            && request.resource.data.counts.keys().hasAll([
+              'pushSent',
+              'pushFailed',
+              'emailSent',
+              'emailFailed',
+              'recipients'
+            ])
+            && request.resource.data.counts.keys().hasOnly([
+              'pushSent',
+              'pushFailed',
+              'emailSent',
+              'emailFailed',
+              'recipients'
+            ])
+            && request.resource.data.counts.pushSent is int
+            && request.resource.data.counts.pushSent >= 0
+            && request.resource.data.counts.pushFailed is int
+            && request.resource.data.counts.pushFailed >= 0
+            && request.resource.data.counts.emailSent is int
+            && request.resource.data.counts.emailSent >= 0
+            && request.resource.data.counts.emailFailed is int
+            && request.resource.data.counts.emailFailed >= 0
+            && request.resource.data.counts.recipients is int
+            && request.resource.data.counts.recipients >= 0))
+        && (!request.resource.data.keys().hasAny(['completedAt'])
+          || request.resource.data.completedAt == null);
+
+      allow update, delete: if false;
+    }
+
     // Parents collection — one document per parent auth UID (parents/{uid}).
     // Stores notification preferences. Parents may read/write only their own
     // document; staff may read/list for notification sending. All preference

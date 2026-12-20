@@ -114,12 +114,14 @@ const state = {
     attendance: new Map(),
     notifications: new Map(),
     parents: new Map(),
-    devices: new Map()
+    devices: new Map(),
+    posts: new Map()
   },
   commits: [],
   commitAuths: [],
   mails: [],
   quota: 100,
+  quotaError: null,
   mailError: null,
   fetchCalls: [],
   oauthCalls: [],
@@ -142,6 +144,7 @@ function resetState() {
   state.commitAuths = [];
   state.mails = [];
   state.quota = 100;
+  state.quotaError = null;
   state.mailError = null;
   state.fetchCalls = [];
   state.oauthCalls = [];
@@ -230,6 +233,43 @@ function seedAttendance(id, overrides) {
 
 function seedNotification(id, jsData) {
   seedDoc('notifications', id, jsData);
+}
+
+function seedPost(id, overrides) {
+  seedDoc('posts', id, Object.assign({
+    title: 'School Announcement',
+    body: 'Default announcement body.',
+    audience: { type: 'all', grade: '', section: '' },
+    sendEmail: false,
+    createdBy: 'staff-1',
+    createdAt: new Date(),
+    status: 'sending',
+    counts: { pushSent: 0, pushFailed: 0, emailSent: 0, emailFailed: 0, recipients: 0 },
+    completedAt: null
+  }, overrides || {}));
+}
+
+function getPost(id) {
+  return state.docs.posts.get(id);
+}
+
+function getPostCounts(doc) {
+  const fields = doc && doc.fields && doc.fields.counts && doc.fields.counts.mapValue &&
+    doc.fields.counts.mapValue.fields;
+  if (!fields) return {};
+  const counts = {};
+  Object.keys(fields).forEach((key) => {
+    counts[key] = parseInt(fields[key].integerValue, 10);
+  });
+  return counts;
+}
+
+function callDeliverPost(postId, overrides) {
+  return callWorker(Object.assign({
+    action: 'deliverPost',
+    idToken: 'test-id-token',
+    postId
+  }, overrides || {}));
 }
 
 function seedDevice(uid, deviceId, token) {
@@ -323,7 +363,10 @@ const sandbox = {
     })
   },
   MailApp: {
-    getRemainingDailyQuota: () => state.quota,
+    getRemainingDailyQuota: () => {
+      if (state.quotaError) throw new Error(state.quotaError);
+      return state.quota;
+    },
     sendEmail: (options) => {
       if (state.mailError) throw new Error(state.mailError);
       state.events.push('mail');
@@ -334,7 +377,13 @@ const sandbox = {
     fetch: (url, options) => {
       state.fetchCalls.push({ url, options });
       if (url.indexOf('identitytoolkit.googleapis.com') !== -1) {
-        return makeResponse(200, { users: [{ localId: 'staff-1' }] });
+        let authBody = {};
+        try { authBody = JSON.parse(options.payload || '{}'); } catch (e) { authBody = {}; }
+        if (authBody.idToken === 'invalid-token') {
+          return makeResponse(400, { error: { message: 'INVALID_ID_TOKEN' } });
+        }
+        const localId = authBody.idToken === 'teacher-token' ? 'staff-2' : 'staff-1';
+        return makeResponse(200, { users: [{ localId: localId }] });
       }
       if (url.indexOf('oauth2.googleapis.com/token') !== -1) {
         state.oauthCalls.push({ url: url, options: options });
@@ -1258,7 +1307,260 @@ check(triggerResult.ok === true && triggerResult.removed === 1, 'removeAbsentTri
 check(state.triggers.filter((t) => t.getHandlerFunction() === 'sendAbsentNotifications').length === 0, 'removeAbsentTrigger: no absent triggers left');
 check(state.triggers.some((t) => t.getHandlerFunction() === 'otherJob'), 'removeAbsentTrigger: keeps unrelated triggers');
 
-// --- 14. Helper behavior exposed for tests ---
+// --- 14. School announcements (posts) delivery ---
+// Successful grouped delivery: one push message per family (parent email),
+// optional email per family, approved/non-withdrawn audience filter, truncated
+// push preview, counts and completion recorded on the post doc.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-parent-1');
+seedDoc('parents', 'parent-2', {
+  email: 'parent2@example.com',
+  prefs: {
+    email: true, push: true, arrival: true, departure: true,
+    late: true, absent: true, earlyDeparture: true
+  }
+});
+seedDevice('parent-2', 'device-2', 'token-parent-2-a');
+seedDevice('parent-2', 'device-3', 'token-parent-2-b');
+seedDoc('students', 'stu-2', {
+  id: 'stu-2', studentName: 'Student Two', guardianEmail: 'parent@example.com',
+  gradeSection: 'Grade 7 - Sampaguita', approved: true, status: 'active'
+});
+seedDoc('students', 'stu-3', {
+  id: 'stu-3', studentName: 'Student Three', guardianEmail: 'parent2@example.com',
+  gradeSection: 'Grade 7 - Sampaguita', approved: true, status: 'active'
+});
+seedDoc('students', 'stu-4', {
+  id: 'stu-4', studentName: 'Withdrawn Four', guardianEmail: 'parent2@example.com',
+  gradeSection: 'Grade 7 - Sampaguita', approved: true, status: 'withdrawn'
+});
+seedDoc('students', 'stu-5', {
+  id: 'stu-5', studentName: 'Pending Five', guardianEmail: 'parent3@example.com',
+  gradeSection: 'Grade 7 - Sampaguita', approved: false, status: 'active'
+});
+seedDoc('students', 'stu-6', {
+  id: 'stu-6', studentName: 'Other Grade', guardianEmail: 'parent4@example.com',
+  gradeSection: 'Grade 8 - Sampaguita', approved: true, status: 'active'
+});
+const LONG_POST_BODY = 'A'.repeat(60) + 'B'.repeat(60);
+seedPost('post-1', {
+  title: 'School closed',
+  body: LONG_POST_BODY,
+  audience: { type: 'section', grade: 'Grade 7', section: 'Sampaguita' },
+  sendEmail: true
+});
+result = callDeliverPost('post-1');
+check(result.ok === true && result.status === 'sent' && result.remaining === 0, 'post delivery: completes and returns sent', JSON.stringify(result));
+check(result.counts.recipients === 2 && result.counts.pushSent === 2 &&
+  result.counts.pushFailed === 0 && result.counts.emailSent === 2 &&
+  result.counts.emailFailed === 0, 'post delivery: grouped counts for 2 families', JSON.stringify(result.counts));
+const deliveredPost = getPost('post-1');
+check(getString(deliveredPost, 'status') === 'sent', 'post delivery: doc status sent');
+check(deliveredPost.fields.completedAt && !!deliveredPost.fields.completedAt.timestampValue, 'post delivery: completedAt timestamp set');
+check(!!deliveredPost.fields.updatedAt && !!deliveredPost.fields.updatedAt.timestampValue, 'post delivery: updatedAt timestamp set');
+check(getInteger(deliveredPost, 'deliveryCursor') === 2, 'post delivery: cursor reaches recipient count');
+const deliveredCounts = getPostCounts(deliveredPost);
+check(deliveredCounts.pushSent === 2 && deliveredCounts.pushFailed === 0 &&
+  deliveredCounts.emailSent === 2 && deliveredCounts.emailFailed === 0 &&
+  deliveredCounts.recipients === 2, 'post delivery: counts stored on post doc', JSON.stringify(deliveredCounts));
+check(state.fcmCalls.length === 3, 'post delivery: sends to all devices of 2 families (1 + 2 devices)', String(state.fcmCalls.length));
+check(state.fcmCalls.every((c) => c.body.message.data && c.body.message.data.kind === 'post'),
+  'post delivery: push data has kind post');
+const postPushNotification = state.fcmCalls[0].body.message.notification;
+check(postPushNotification.title === 'School closed', 'post delivery: push title matches post title');
+check(postPushNotification.body === LONG_POST_BODY.slice(0, 100),
+  'post delivery: push body truncated to first 100 chars', postPushNotification.body);
+const allPushText = JSON.stringify(state.fcmCalls.map((c) => c.body));
+check(allPushText.indexOf('Student Two') === -1 && allPushText.indexOf('Student Three') === -1 &&
+  allPushText.indexOf('123456789012') === -1, 'post delivery: push payload has no student names or student data');
+check(state.mails.length === 2, 'post delivery: one email per family (2 families)', String(state.mails.length));
+const mailRecipients = state.mails.map((m) => m.to).sort().join(',');
+check(mailRecipients === 'parent2@example.com,parent@example.com', 'post delivery: emails grouped by unique guardian email', mailRecipients);
+check(state.mails[0].subject === 'School closed' && state.mails[0].body.indexOf(LONG_POST_BODY) !== -1,
+  'post delivery: email uses title and full body');
+check(state.commits.length === 3, 'post delivery: claim + batch progress + final commit', String(state.commits.length));
+check(state.commitAuths.length === 3 && state.commitAuths.every((a) => a === 'Bearer ' + OAUTH_TOKEN),
+  'post delivery: commits use service account token');
+const studentPostQuery = state.queries.find((q) => q.collectionId === 'students' && q.filter &&
+  q.filter.field && q.filter.field.fieldPath === 'approved');
+check(!!studentPostQuery && studentPostQuery.filter.value.booleanValue === true &&
+  studentPostQuery.auth === 'Bearer ' + OAUTH_TOKEN,
+  'post delivery: student lookup filters approved with service account token');
+check(state.queries.some((q) => q.collectionId === 'parents' && q.filter &&
+  q.filter.field.fieldPath === 'email'),
+  'post delivery: parent prefs looked up by email');
+
+// Idempotency: sent posts and recently-sending posts never re-send.
+const fcmAfterFirst = state.fcmCalls.length;
+const mailsAfterFirst = state.mails.length;
+const commitsAfterFirst = state.commits.length;
+result = callDeliverPost('post-1');
+check(result.ok === true && result.status === 'already' && result.counts.pushSent === 2,
+  'post idempotency: sent post returns already with counts', JSON.stringify(result));
+check(state.fcmCalls.length === fcmAfterFirst && state.mails.length === mailsAfterFirst &&
+  state.commits.length === commitsAfterFirst, 'post idempotency: sent post causes no writes or sends');
+seedPost('post-recent', { status: 'sending', updatedAt: new Date(Date.now() - 2 * 60 * 1000) });
+result = callDeliverPost('post-recent');
+check(result.ok === true && result.status === 'already', 'post idempotency: sending post with progress 2 min ago returns already', JSON.stringify(result));
+check(state.fcmCalls.length === fcmAfterFirst && state.mails.length === mailsAfterFirst &&
+  state.commits.length === commitsAfterFirst && getString(getPost('post-recent'), 'status') === 'sending',
+  'post idempotency: recent sending post is untouched');
+
+// Resume from a stored cursor on a stale sending post.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-parent-1');
+seedDevice('parent-2', 'device-2', 'token-parent-2');
+seedDoc('parents', 'parent-2', { email: 'parent2@example.com' });
+seedDoc('students', 'stu-2', {
+  id: 'stu-2', studentName: 'Student Two', guardianEmail: 'parent@example.com',
+  gradeSection: 'Grade 7', approved: true, status: 'active'
+});
+seedDoc('students', 'stu-3', {
+  id: 'stu-3', studentName: 'Student Three', guardianEmail: 'parent2@example.com',
+  gradeSection: 'Grade 7', approved: true, status: 'active'
+});
+seedPost('post-resume', {
+  title: 'Resumed post',
+  body: 'Resumed body',
+  audience: { type: 'all', grade: '', section: '' },
+  status: 'sending',
+  updatedAt: new Date(Date.now() - 10 * 60 * 1000),
+  deliveryCursor: 1,
+  counts: { pushSent: 1, pushFailed: 0, emailSent: 0, emailFailed: 0, recipients: 1 }
+});
+result = callDeliverPost('post-resume');
+check(result.ok === true && result.status === 'sent' && result.remaining === 0,
+  'post resume: stale sending post resumes and completes', JSON.stringify(result));
+check(state.fcmCalls.length === 1 && state.fcmCalls[0].body.message.token === 'token-parent-1',
+  'post resume: only remaining family is delivered', JSON.stringify(state.fcmCalls.map((c) => c.body.message.token)));
+const resumedCounts = getPostCounts(getPost('post-resume'));
+check(resumedCounts.recipients === 2 && resumedCounts.pushSent === 2,
+  'post resume: counts accumulate on the post doc', JSON.stringify(resumedCounts));
+check(state.commits.length === 3 && state.mails.length === 0, 'post resume: claim, progress and final commits only');
+
+// Quota failure is recorded but does not block push and does not fail the post.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+state.quota = 0;
+seedPost('post-quota', { title: 'Quota test', sendEmail: true });
+result = callDeliverPost('post-quota');
+check(result.ok === true && result.status === 'sent', 'post quota: push success keeps final status sent', JSON.stringify(result));
+const quotaPostCounts = getPostCounts(getPost('post-quota'));
+check(quotaPostCounts.pushSent === 1 && quotaPostCounts.emailFailed === 1 && quotaPostCounts.emailSent === 0,
+  'post quota: push counted sent and email counted failed', JSON.stringify(quotaPostCounts));
+check(state.fcmCalls.length === 1 && state.mails.length === 0, 'post quota: push sent and zero-quota email skipped');
+
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+state.quotaError = 'quota service unavailable';
+seedPost('post-quota-error', { title: 'Quota service error', sendEmail: true });
+result = callDeliverPost('post-quota-error');
+const quotaErrorCounts = getPostCounts(getPost('post-quota-error'));
+check(result.ok === true && result.status === 'sent' && quotaErrorCounts.pushSent === 1 &&
+  quotaErrorCounts.emailFailed === 1 && state.fcmCalls.length === 1 && state.mails.length === 0,
+  'post quota error: thrown quota error is counted, push still delivered', JSON.stringify(quotaErrorCounts));
+
+// Parent preferences: push off/email on, then email off/push on.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+seedDoc('parents', 'parent-1', {
+  email: 'parent@example.com',
+  prefs: {
+    email: true, push: false, arrival: true, departure: true,
+    late: true, absent: true, earlyDeparture: true
+  }
+});
+seedPost('post-nopush', { title: 'No push', sendEmail: true });
+result = callDeliverPost('post-nopush');
+const noPushCounts = getPostCounts(getPost('post-nopush'));
+check(result.ok === true && noPushCounts.pushSent === 0 && noPushCounts.emailSent === 1 &&
+  state.fcmCalls.length === 0 && state.mails.length === 1 && state.deviceListCalls.length === 0,
+  'post prefs: push off skips push and still sends email', JSON.stringify(noPushCounts));
+
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+seedDoc('parents', 'parent-1', {
+  email: 'parent@example.com',
+  prefs: {
+    email: false, push: true, arrival: true, departure: true,
+    late: true, absent: true, earlyDeparture: true
+  }
+});
+seedPost('post-noemail', { title: 'No email', sendEmail: true });
+result = callDeliverPost('post-noemail');
+const noEmailCounts = getPostCounts(getPost('post-noemail'));
+check(result.ok === true && noEmailCounts.pushSent === 1 && noEmailCounts.emailSent === 0 &&
+  state.fcmCalls.length === 1 && state.mails.length === 0,
+  'post prefs: email off skips email and still sends push', JSON.stringify(noEmailCounts));
+
+// Dry run skips push and email but still resolves recipients and completes.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+scriptProps.EMAIL_DRY_RUN = 'true';
+seedPost('post-dry', { title: 'Dry run', sendEmail: true });
+result = callDeliverPost('post-dry');
+const dryPost = getPost('post-dry');
+const dryCounts = getPostCounts(dryPost);
+check(result.ok === true && result.status === 'sent' && dryCounts.recipients === 1 &&
+  dryCounts.pushSent === 0 && dryCounts.emailSent === 0,
+  'post dry run: completes with recipients and no sends', JSON.stringify(dryCounts));
+check(state.fcmCalls.length === 0 && state.mails.length === 0 &&
+  !!dryPost.fields.completedAt && !!dryPost.fields.completedAt.timestampValue,
+  'post dry run: no push/email and completedAt set');
+
+// Permanent push error deletes dead device; all-failed post ends failed.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-bad', 'token-bad');
+state.fcmResponder = () => fcmError(404, 'NOT_FOUND', 'UNREGISTERED');
+seedPost('post-dead', { title: 'Dead device', sendEmail: false });
+result = callDeliverPost('post-dead');
+const deadPostCounts = getPostCounts(getPost('post-dead'));
+check(result.ok === true && result.status === 'failed' && deadPostCounts.pushFailed === 1 &&
+  deadPostCounts.pushSent === 0, 'post permanent push error: all failed -> status failed', JSON.stringify(deadPostCounts));
+check(state.fcmCalls.length === 1 && state.sleeps.length === 0 &&
+  state.deviceDeleteCalls.length === 1 && state.docs.devices.size === 0,
+  'post permanent push error: no retry, dead device deleted');
+check(!!getPost('post-dead').fields.completedAt, 'post permanent push error: completedAt set');
+
+// Transient push error retries with backoff and succeeds.
+resetState();
+enablePush();
+seedDevice('parent-1', 'device-1', 'token-1');
+state.fcmResponder = (body, idx) => (idx < 1 ? fcmError(503, 'UNAVAILABLE', 'UNAVAILABLE') : null);
+seedPost('post-retry', { title: 'Retry push', sendEmail: false });
+result = callDeliverPost('post-retry');
+const retryPostCounts = getPostCounts(getPost('post-retry'));
+check(result.ok === true && result.status === 'sent' && state.fcmCalls.length === 2 &&
+  state.sleeps.join(',') === '500' && retryPostCounts.pushSent === 1 &&
+  retryPostCounts.pushFailed === 0,
+  'post transient push error: retries with backoff and succeeds', JSON.stringify(retryPostCounts));
+
+// Admin-only authorization for deliverPost.
+resetState();
+seedDoc('staff', 'staff-2', { name: 'Teacher', role: 'teacher' });
+seedPost('post-auth', {});
+result = callDeliverPost('post-auth', { idToken: 'teacher-token' });
+check(result.ok === false && result.error === 'Admin only',
+  'post delivery auth: non-admin staff rejected', JSON.stringify(result));
+result = callDeliverPost('post-auth', { idToken: 'invalid-token' });
+check(result.ok === false && result.error === 'Invalid token',
+  'post delivery auth: invalid token rejected', JSON.stringify(result));
+result = callDeliverPost('post-auth', { idToken: '' });
+check(result.ok === false && /Missing/.test(result.error || ''),
+  'post delivery auth: missing token rejected', JSON.stringify(result));
+check(state.commits.length === 0 && state.fcmCalls.length === 0 && state.mails.length === 0 &&
+  getString(getPost('post-auth'), 'status') === 'sending',
+  'post delivery auth: rejected calls perform no writes or sends');
+
+// --- 15. Helper behavior exposed for tests ---
 check(sandbox.buildNotificationId('stu-9', 20000, 'departure') === 'stu-9_20000_departure', 'buildNotificationId helper matches shared format');
 check(sandbox.deriveEventTypeForAttendance('time_in', manilaDate(LOG_DAY, 8, 1).getTime(), { lateAfter: '08:00' }) === 'late', 'worker derives late after lateAfter');
 check(sandbox.deriveEventTypeForAttendance('time_out', manilaDate(LOG_DAY, 14, 0).getTime(), { earlyDepartureBefore: '' }) === 'departure', 'worker derives departure when early cutoff blank');

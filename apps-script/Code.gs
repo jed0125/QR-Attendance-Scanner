@@ -31,6 +31,10 @@ var MAX_PUSH_ATTEMPTS = 5;
 var PUSH_RETRY_BASE_MS = 500;
 var ABSENT_RUN_BUDGET_MS = 4 * 60 * 1000;
 var ABSENT_BATCH_SIZE = 20;
+var POST_RUN_BUDGET_MS = 4 * 60 * 1000;
+var POST_STALE_SENDING_MS = 3 * 60 * 1000;
+var POST_BATCH_SIZE = 20;
+var POST_BODY_PREVIEW_LENGTH = 100;
 var OAUTH_TOKEN_CACHE_SECONDS = 3000;
 var DEFAULT_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 var FCM_OAUTH_SCOPES = 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore';
@@ -73,6 +77,11 @@ function doPost(e) {
       payload = JSON.parse(e.postData.contents);
     } catch (parseError) {
       return jsonResponse({ ok: false, error: 'Invalid JSON' }, 400);
+    }
+
+    // School announcement delivery action (Task D).
+    if (payload.action === 'deliverPost' || payload.action === 'sendPost') {
+      return handleDeliverPost(payload);
     }
 
     const idToken = payload.idToken;
@@ -441,6 +450,584 @@ function doPost(e) {
     // Never leak stack traces or tokens in responses
     console.error('doPost error: ' + error.message);
     return jsonResponse({ ok: false, error: 'Internal error' }, 500);
+  }
+}
+
+/**
+ * School announcement (posts) delivery action. Admin staff only.
+ * Idempotent: sent or recently-sending posts are never re-sent. Processes
+ * recipients in batches within a ~4 minute budget and persists a cursor and
+ * counts so the next call resumes where it stopped.
+ * @param {Object} payload
+ * @return {TextOutput}
+ */
+function handleDeliverPost(payload) {
+  try {
+    const idToken = payload.idToken;
+    const postId = payload.postId ? String(payload.postId) : '';
+    if (!idToken || !postId) {
+      return jsonResponse({ ok: false, error: 'Missing idToken or postId' }, 400);
+    }
+
+    const userInfo = verifyIdToken(idToken);
+    if (!userInfo || !userInfo.users || userInfo.users.length === 0) {
+      return jsonResponse({ ok: false, error: 'Invalid token' }, 401);
+    }
+
+    const uid = userInfo.users[0].localId;
+    const staffDoc = getFirestoreDoc(uid, 'staff', idToken);
+    if (!staffDoc || !staffDoc.fields) {
+      return jsonResponse({ ok: false, error: 'Not authorized' }, 403);
+    }
+    if (getStringField(staffDoc, 'role') !== 'admin') {
+      return jsonResponse({ ok: false, error: 'Admin only' }, 403);
+    }
+
+    let accessToken;
+    try {
+      accessToken = getServiceAccountAccessToken();
+    } catch (e) {
+      return jsonResponse({ ok: false, error: 'Service account unavailable' }, 500);
+    }
+
+    const postDoc = getFirestoreDocWithToken(postId, 'posts', accessToken);
+    if (!postDoc || !postDoc.fields) {
+      return jsonResponse({ ok: false, error: 'Post not found' }, 404);
+    }
+
+    const status = getStringField(postDoc, 'status') || '';
+    const updatedAt = getTimestampField(postDoc, 'updatedAt');
+    if (status === 'sent') {
+      return jsonResponse({
+        ok: true,
+        status: 'already',
+        postId: postId,
+        counts: parsePostCountsFromDoc(postDoc)
+      });
+    }
+    if (status === 'sending' && updatedAt &&
+        (Date.now() - updatedAt.getTime()) <= POST_STALE_SENDING_MS) {
+      return jsonResponse({
+        ok: true,
+        status: 'already',
+        postId: postId,
+        counts: parsePostCountsFromDoc(postDoc)
+      });
+    }
+    if (status !== 'sending' && status !== 'failed') {
+      return jsonResponse({ ok: false, error: 'Invalid post status' }, 400);
+    }
+
+    const title = getStringField(postDoc, 'title') || '';
+    const body = getStringField(postDoc, 'body') || '';
+    const sendEmail = getBooleanField(postDoc, 'sendEmail') === true;
+    const audience = parsePostAudienceFromDoc(postDoc);
+    if (!audience || !audience.type) {
+      return jsonResponse({ ok: false, error: 'Invalid post audience' }, 400);
+    }
+
+    let cursor = getNumberField(postDoc, 'deliveryCursor');
+    if (!Number.isInteger(cursor) || cursor < 0) cursor = 0;
+    let counts = parsePostCountsFromDoc(postDoc);
+    if (status === 'failed') {
+      // A retry of a failed post starts again; only sent/active-sending are
+      // protected from re-sending.
+      cursor = 0;
+      counts = zeroPostCounts();
+    }
+
+    const claim = commitPostProgress(postId, accessToken, {
+      status: 'sending',
+      counts: counts,
+      cursor: cursor,
+      clearCompletedAt: true
+    });
+    if (!claim.ok) {
+      return jsonResponse({ ok: false, error: 'Failed to claim post' }, 500);
+    }
+
+    let studentsDocs;
+    try {
+      studentsDocs = queryFirestoreCollection('students', {
+        field: { fieldPath: 'approved' },
+        op: 'EQUAL',
+        value: { booleanValue: true }
+      }, accessToken);
+    } catch (e) {
+      return jsonResponse({ ok: false, error: 'Recipient lookup failed' }, 500);
+    }
+
+    const recipientEmails = resolvePostRecipientEmails(studentsDocs, audience);
+    counts.recipients = recipientEmails.length;
+    if (cursor > recipientEmails.length) cursor = recipientEmails.length;
+
+    const props = PropertiesService.getScriptProperties();
+    const dryRun = props.getProperty('EMAIL_DRY_RUN') === 'true';
+    const sa = getServiceAccountConfig();
+    const projectId = (sa && sa.project_id) || props.getProperty('FIREBASE_PROJECT_ID');
+    let schoolName = '';
+    try {
+      const settingsDoc = getFirestoreDocWithToken('school', 'settings', accessToken);
+      schoolName = resolveSchoolName(parseSettingsFromDoc(settingsDoc));
+    } catch (e) {
+      schoolName = resolveSchoolName(null);
+    }
+
+    const startedAt = Date.now();
+    let index = cursor;
+    let timedOut = false;
+    while (index < recipientEmails.length) {
+      if (Date.now() - startedAt >= POST_RUN_BUDGET_MS) {
+        timedOut = true;
+        break;
+      }
+      const batchEnd = Math.min(index + POST_BATCH_SIZE, recipientEmails.length);
+      for (let i = index; i < batchEnd; i++) {
+        if (Date.now() - startedAt >= POST_RUN_BUDGET_MS) {
+          timedOut = true;
+          break;
+        }
+        const outcome = deliverPostToRecipient({
+          postId: postId,
+          title: title,
+          body: body,
+          sendEmail: sendEmail,
+          guardianEmail: recipientEmails[i],
+          accessToken: accessToken,
+          projectId: projectId,
+          schoolName: schoolName,
+          dryRun: dryRun
+        });
+        if (outcome.pushSent) counts.pushSent++;
+        else if (outcome.pushFailed) counts.pushFailed++;
+        if (outcome.emailSent) counts.emailSent++;
+        else if (outcome.emailFailed) counts.emailFailed++;
+        index++;
+      }
+      const progress = commitPostProgress(postId, accessToken, {
+        status: 'sending',
+        counts: counts,
+        cursor: index,
+        clearCompletedAt: true
+      });
+      if (!progress.ok) {
+        return jsonResponse({ ok: false, error: 'Failed to update post progress' }, 500);
+      }
+      if (timedOut) break;
+    }
+
+    const remaining = Math.max(0, recipientEmails.length - index);
+    if (remaining > 0) {
+      return jsonResponse({
+        ok: true,
+        status: 'sending',
+        partial: true,
+        postId: postId,
+        counts: counts,
+        remaining: remaining
+      });
+    }
+
+    const allFailed = (counts.pushFailed + counts.emailFailed) > 0 &&
+      (counts.pushSent + counts.emailSent) === 0;
+    const finalStatus = allFailed ? 'failed' : 'sent';
+    const finalCommit = commitPostProgress(postId, accessToken, {
+      status: finalStatus,
+      counts: counts,
+      cursor: index,
+      done: true
+    });
+    if (!finalCommit.ok) {
+      return jsonResponse({ ok: false, error: 'Failed to finalize post' }, 500);
+    }
+    return jsonResponse({
+      ok: true,
+      status: finalStatus,
+      postId: postId,
+      counts: counts,
+      remaining: 0
+    });
+  } catch (error) {
+    console.error('deliverPost error: ' + error.message);
+    return jsonResponse({ ok: false, error: 'Internal error' }, 500);
+  }
+}
+
+/**
+ * Parse a post audience map.
+ * @param {Object|null} doc
+ * @return {{type:string, grade:string, section:string}|null}
+ */
+function parsePostAudienceFromDoc(doc) {
+  const af = doc && doc.fields && doc.fields.audience &&
+    doc.fields.audience.mapValue && doc.fields.audience.mapValue.fields;
+  if (!af) return null;
+  return {
+    type: af.type && typeof af.type.stringValue === 'string' ? af.type.stringValue : '',
+    grade: af.grade && typeof af.grade.stringValue === 'string' ? af.grade.stringValue : '',
+    section: af.section && typeof af.section.stringValue === 'string' ? af.section.stringValue : ''
+  };
+}
+
+/**
+ * Zeroed delivery counts for a post.
+ * @return {Object}
+ */
+function zeroPostCounts() {
+  return {
+    pushSent: 0,
+    pushFailed: 0,
+    emailSent: 0,
+    emailFailed: 0,
+    recipients: 0
+  };
+}
+
+/**
+ * Parse post delivery counts from a Firestore document.
+ * @param {Object|null} doc
+ * @return {Object}
+ */
+function parsePostCountsFromDoc(doc) {
+  const counts = zeroPostCounts();
+  const cf = doc && doc.fields && doc.fields.counts &&
+    doc.fields.counts.mapValue && doc.fields.counts.mapValue.fields;
+  if (!cf) return counts;
+  for (const key in counts) {
+    if (!Object.prototype.hasOwnProperty.call(counts, key)) continue;
+    const field = cf[key];
+    if (!field) continue;
+    const raw = field.integerValue !== undefined ? field.integerValue : field.doubleValue;
+    const parsed = parseInt(raw, 10);
+    if (!isNaN(parsed) && parsed >= 0) counts[key] = parsed;
+  }
+  return counts;
+}
+
+/**
+ * Persist post delivery progress (status, counts, cursor, updatedAt and
+ * optionally completedAt) using the service-account token.
+ * @param {string} postId
+ * @param {string} accessToken
+ * @param {Object} options
+ * @return {{ok:boolean, statusCode:number}}
+ */
+function commitPostProgress(postId, accessToken, options) {
+  const projectId = PropertiesService.getScriptProperties().getProperty('FIREBASE_PROJECT_ID');
+  if (!projectId) throw new Error('FIREBASE_PROJECT_ID not configured');
+  const docName = 'projects/' + projectId + '/databases/(default)/documents/posts/' +
+    encodeURIComponent(postId);
+  const counts = options.counts || zeroPostCounts();
+  const fields = {
+    status: { stringValue: options.status },
+    counts: {
+      mapValue: {
+        fields: {
+          pushSent: { integerValue: String(counts.pushSent || 0) },
+          pushFailed: { integerValue: String(counts.pushFailed || 0) },
+          emailSent: { integerValue: String(counts.emailSent || 0) },
+          emailFailed: { integerValue: String(counts.emailFailed || 0) },
+          recipients: { integerValue: String(counts.recipients || 0) }
+        }
+      }
+    },
+    deliveryCursor: { integerValue: String(options.cursor || 0) }
+  };
+  const updateMask = ['status', 'counts', 'deliveryCursor', 'updatedAt'];
+  const updateTransforms = [
+    { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }
+  ];
+  if (options.done) {
+    updateMask.push('completedAt');
+    updateTransforms.push({ fieldPath: 'completedAt', setToServerValue: 'REQUEST_TIME' });
+  } else if (options.clearCompletedAt) {
+    updateMask.push('completedAt');
+  }
+  const writeObj = {
+    currentDocument: { exists: true },
+    updateMask: { fieldPaths: updateMask },
+    update: { name: docName, fields: fields },
+    updateTransforms: updateTransforms
+  };
+  const res = executeCommit(projectId, accessToken, writeObj);
+  return { ok: res.ok, statusCode: res.statusCode };
+}
+
+/**
+ * Resolve unique guardian emails for approved, non-withdrawn students that
+ * match the post audience. Parents with the same email are grouped once.
+ * @param {Object[]} studentsDocs
+ * @param {{type:string, grade:string, section:string}} audience
+ * @return {string[]}
+ */
+function resolvePostRecipientEmails(studentsDocs, audience) {
+  const seen = {};
+  const emails = [];
+  for (let i = 0; i < studentsDocs.length; i++) {
+    const doc = studentsDocs[i];
+    if (getBooleanField(doc, 'approved') !== true) continue;
+    if (getStringField(doc, 'status') === 'withdrawn') continue;
+    if (!studentMatchesPostAudience(doc, audience)) continue;
+    const email = (getStringField(doc, 'guardianEmail') || '').trim().toLowerCase();
+    if (!email || seen[email]) continue;
+    seen[email] = true;
+    emails.push(email);
+  }
+  emails.sort();
+  return emails;
+}
+
+/**
+ * Split a stored gradeSection like "Grade 7 - Sampaguita" into grade/section.
+ * @param {string} gradeSection
+ * @return {{grade:string, section:string}}
+ */
+function parseGradeSectionForPost(gradeSection) {
+  const raw = String(gradeSection || '').trim();
+  if (!raw) return { grade: '', section: '' };
+  const parts = raw.split(/\s+[-–—]\s+/);
+  if (parts.length >= 2) {
+    return {
+      grade: parts[0].trim(),
+      section: parts.slice(1).join(' - ').trim()
+    };
+  }
+  return { grade: raw, section: '' };
+}
+
+/**
+ * Normalize audience/grade/section comparisons.
+ * @param {string} value
+ * @return {string}
+ */
+function normalizePostAudienceValue(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Whether a student document matches a post audience.
+ * @param {Object} studentDoc
+ * @param {{type:string, grade:string, section:string}} audience
+ * @return {boolean}
+ */
+function studentMatchesPostAudience(studentDoc, audience) {
+  if (!audience || !audience.type) return false;
+  if (audience.type === 'all') return true;
+  const rawGradeSection = getStringField(studentDoc, 'gradeSection') || '';
+  const parsed = parseGradeSectionForPost(rawGradeSection);
+  const studentGrade = normalizePostAudienceValue(parsed.grade);
+  const studentSection = normalizePostAudienceValue(parsed.section);
+  const full = normalizePostAudienceValue(rawGradeSection);
+  const wantGrade = normalizePostAudienceValue(audience.grade);
+  const wantSection = normalizePostAudienceValue(audience.section);
+
+  if (audience.type === 'grade') {
+    return !!wantGrade && (studentGrade === wantGrade || full === wantGrade);
+  }
+  if (audience.type === 'section') {
+    if (wantGrade && wantSection) {
+      return studentGrade === wantGrade && studentSection === wantSection;
+    }
+    if (wantSection) {
+      return studentSection === wantSection || full === wantSection;
+    }
+    return !!wantGrade && studentGrade === wantGrade;
+  }
+  return false;
+}
+
+/**
+ * Deliver a post to one guardian email (one parent message). Push is
+ * attempted before optional email so email/quota errors never block push.
+ * @param {Object} options
+ * @return {{pushSent:boolean, pushFailed:boolean, emailSent:boolean, emailFailed:boolean}}
+ */
+function deliverPostToRecipient(options) {
+  const result = {
+    pushSent: false,
+    pushFailed: false,
+    emailSent: false,
+    emailFailed: false
+  };
+  if (options.dryRun) return result;
+
+  const parentRecord = findParentByEmail(options.guardianEmail, options.accessToken);
+  const prefs = parentRecord ? parentRecord.prefs : null;
+  const pushEnabled = !prefs || prefs.push !== false;
+  const emailEnabled = !prefs || prefs.email !== false;
+
+  if (pushEnabled) {
+    const pushRes = deliverPostPush({
+      parentRecord: parentRecord,
+      title: options.title,
+      body: options.body,
+      postId: options.postId,
+      accessToken: options.accessToken,
+      projectId: options.projectId
+    });
+    if (pushRes && pushRes.status === 'sent') result.pushSent = true;
+    else if (pushRes && pushRes.status === 'failed') result.pushFailed = true;
+  }
+
+  if (options.sendEmail && emailEnabled) {
+    try {
+      const remaining = MailApp.getRemainingDailyQuota();
+      if (remaining <= 0) {
+        result.emailFailed = true;
+      } else {
+        const mailRes = sendPostEmail(options.title, options.body, options.guardianEmail, options.schoolName);
+        if (mailRes.ok) result.emailSent = true;
+        else result.emailFailed = true;
+      }
+    } catch (e) {
+      // Email/quota errors are recorded per recipient and never undo push.
+      result.emailFailed = true;
+    }
+  }
+  return result;
+}
+
+/**
+ * Send a post push to all devices of one parent using the FCM HTTP v1 API,
+ * with the same retry/backoff and dead-token cleanup as attendance pushes.
+ * Payload contains only the post title and the first ~100 body characters.
+ * @param {Object} options
+ * @return {{status:string, lastError?:string, reason?:string}}
+ */
+function deliverPostPush(options) {
+  if (!options.parentRecord || !options.parentRecord.uid) {
+    return { status: 'skipped', reason: 'no_parent' };
+  }
+  const message = {
+    title: String(options.title || ''),
+    body: String(options.body || '').slice(0, POST_BODY_PREVIEW_LENGTH),
+    data: { kind: 'post' }
+  };
+  return sendPostPushToParent(
+    options.parentRecord,
+    options.accessToken,
+    options.projectId,
+    message
+  );
+}
+
+/**
+ * Send one FCM message to each device of a parent. Retries transient failures
+ * up to MAX_PUSH_ATTEMPTS with exponential backoff and deletes dead tokens.
+ * @param {{uid:string}} parentRecord
+ * @param {string} accessToken
+ * @param {string} projectId
+ * @param {{title:string, body:string, data:Object}} message
+ * @return {{status:string, lastError?:string}}
+ */
+function sendPostPushToParent(parentRecord, accessToken, projectId, message) {
+  let devices;
+  try {
+    devices = listParentDevices(parentRecord.uid, accessToken);
+  } catch (e) {
+    return { status: 'failed', lastError: 'device list failed' };
+  }
+  if (!devices.length) {
+    return { status: 'skipped', lastError: 'no devices' };
+  }
+
+  let sentCount = 0;
+  let lastError = null;
+  let sawTransient = false;
+  for (let d = 0; d < devices.length; d++) {
+    const device = devices[d];
+    let tokenDone = false;
+    let tokenAttempt = 0;
+    while (tokenAttempt < MAX_PUSH_ATTEMPTS && !tokenDone) {
+      tokenAttempt++;
+      const sendRes = sendFcmMessage(accessToken, projectId, device.token, message);
+      if (sendRes.ok) {
+        sentCount++;
+        tokenDone = true;
+        break;
+      }
+      lastError = sendRes.errorCode || 'push failed';
+      if (sendRes.permanent) {
+        if (sendRes.errorCode === 'UNREGISTERED' || sendRes.errorCode === 'INVALID_ARGUMENT') {
+          try {
+            deleteParentDevice(parentRecord.uid, device.deviceId, accessToken);
+          } catch (e) {
+            // Device cleanup is best-effort; delivery outcome is still permanent.
+          }
+        }
+        tokenDone = true;
+        break;
+      }
+      if (sendRes.transient) {
+        sawTransient = true;
+        if (tokenAttempt < MAX_PUSH_ATTEMPTS) {
+          const delay = PUSH_RETRY_BASE_MS * Math.pow(2, tokenAttempt - 1);
+          try {
+            Utilities.sleep(delay);
+          } catch (e) {
+            // Sleep is best-effort in tests/runtime.
+          }
+          continue;
+        }
+        tokenDone = true;
+        break;
+      }
+      tokenDone = true;
+      break;
+    }
+  }
+
+  if (sentCount > 0) return { status: 'sent', lastError: null };
+  if (sawTransient) return { status: 'failed', lastError: lastError || 'UNAVAILABLE' };
+  return { status: 'failed', lastError: lastError || 'push failed' };
+}
+
+/**
+ * Send a school announcement email.
+ * @param {string} title
+ * @param {string} body
+ * @param {string} guardianEmail
+ * @param {string} [schoolNameOverride]
+ * @return {{ok:boolean, error?:string}}
+ */
+function sendPostEmail(title, body, guardianEmail, schoolNameOverride) {
+  try {
+    const senderName = PropertiesService.getScriptProperties().getProperty('SENDER_NAME') || 'School Attendance';
+    const replyTo = PropertiesService.getScriptProperties().getProperty('REPLY_TO') || null;
+    const schoolName = (typeof schoolNameOverride === 'string' && schoolNameOverride.trim())
+      ? schoolNameOverride.trim()
+      : resolveSchoolName(null);
+    const subject = String(title || '').slice(0, 100);
+    const textBody = String(body || '') + '\n\n— ' + schoolName;
+    const escapedSchool = escapeHtml(schoolName);
+    const escapedTitle = escapeHtml(subject);
+    const escapedBody = escapeHtml(String(body || '')).replace(/\r?\n/g, '<br>');
+    const fontStack = '-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif';
+    const htmlBody = '<!DOCTYPE html>' +
+      '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>' +
+      '<body style="margin:0;padding:24px 12px;background-color:#F6F3EC;font-family:' + fontStack + ';color:#0B2A14;">' +
+      '<div style="width:100%;max-width:560px;margin:0 auto;box-sizing:border-box;">' +
+      '<div style="background-color:#FFFFFF;border:1px solid #E4DFD0;border-radius:18px;overflow:hidden;">' +
+      '<div style="background-color:#0F4A24;padding:20px 24px 16px;border-bottom:4px solid #F5B400;color:#FFFFFF;font-family:' + fontStack + ';font-size:18px;font-weight:700;line-height:1.3;">' + escapedSchool + '</div>' +
+      '<div style="padding:24px;">' +
+      '<h1 style="margin:0 0 12px;font-family:' + fontStack + ';font-size:20px;font-weight:700;line-height:1.4;color:#0B2A14;">' + escapedTitle + '</h1>' +
+      '<p style="margin:0;font-family:' + fontStack + ';font-size:15px;line-height:1.6;color:#0B2A14;">' + escapedBody + '</p>' +
+      '</div>' +
+      '<div style="padding:16px 24px 20px;border-top:1px solid #E4DFD0;color:#5B6B5F;font-family:' + fontStack + ';font-size:12px;line-height:1.5;">This is an automated school announcement from ' + escapedSchool + '.</div>' +
+      '</div></div></body></html>';
+
+    const mailOptions = {
+      to: guardianEmail,
+      subject: subject,
+      body: textBody,
+      htmlBody: htmlBody,
+      name: senderName
+    };
+    if (replyTo) mailOptions.replyTo = replyTo;
+    MailApp.sendEmail(mailOptions);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error && error.message ? error.message : error).substring(0, 200) };
   }
 }
 

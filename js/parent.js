@@ -39,6 +39,7 @@ const tabPanels = {
   history: document.querySelector("#panel-history"),
   summary: document.querySelector("#panel-summary"),
   notifications: document.querySelector("#panel-notifications"),
+  announcements: document.querySelector("#panel-announcements"),
   preferences: document.querySelector("#panel-preferences")
 };
 const todayContainer = document.querySelector("#today-container");
@@ -53,6 +54,9 @@ const lateDatesList = document.querySelector("#late-dates");
 const absentDatesList = document.querySelector("#absent-dates");
 const notificationList = document.querySelector("#notification-list");
 const notificationEmpty = document.querySelector("#notification-empty");
+const postsList = document.querySelector("#posts-list");
+const postsEmpty = document.querySelector("#posts-empty");
+const postsBadge = document.querySelector("#posts-unread-badge");
 const prefsMessage = document.querySelector("#prefs-message");
 const pushMessage = document.querySelector("#push-message");
 const installAppButton = document.querySelector("#install-app-button");
@@ -82,6 +86,9 @@ const DEVICE_ALERTS_BLOCKED_MESSAGE =
 let deviceAlertsModule = null;
 let deviceAlertsLoadError = null;
 let deviceAlertsLoadPromise = null;
+let familyPostsModule = null;
+let familyPostsLoadError = null;
+let familyPostsLoadPromise = null;
 
 function loadDeviceAlertsModule() {
   if (deviceAlertsModule) return Promise.resolve(deviceAlertsModule);
@@ -109,6 +116,57 @@ function markDeviceAlertsUnavailable() {
   showPushMessage(DEVICE_ALERTS_BLOCKED_MESSAGE, true);
 }
 
+function loadFamilyPostsModule() {
+  if (familyPostsModule) return Promise.resolve(familyPostsModule);
+  if (!familyPostsLoadPromise) {
+    familyPostsLoadPromise = (async () => {
+      try {
+        const module = await import("./family-posts.js");
+        familyPostsModule = module;
+        return module;
+      } catch (error) {
+        familyPostsLoadError = error || new Error("family posts module failed to load");
+        familyPostsModule = null;
+        const code = (error && (error.code || error.name || error.message)) || "module_load_error";
+        console.warn(`Announcements module blocked or unavailable (${code}):`, error);
+        return null;
+      }
+    })();
+  }
+  return familyPostsLoadPromise;
+}
+
+async function refreshAnnouncements({ markSeen = false } = {}) {
+  const module = await loadFamilyPostsModule();
+  if (!module) {
+    if (postsList) postsList.replaceChildren();
+    if (postsEmpty) {
+      postsEmpty.textContent = "Announcements are unavailable right now.";
+      postsEmpty.hidden = false;
+    }
+    return;
+  }
+  try {
+    await module.loadFamilyPosts({
+      db,
+      students,
+      listEl: postsList,
+      emptyEl: postsEmpty,
+      badgeEl: postsBadge
+    });
+    if (markSeen) {
+      module.markFamilyPostsSeen({ badgeEl: postsBadge });
+    }
+  } catch (error) {
+    console.warn("Announcements load failed:", error);
+    if (postsList) postsList.replaceChildren();
+    if (postsEmpty) {
+      postsEmpty.textContent = "Unable to load announcements right now.";
+      postsEmpty.hidden = false;
+    }
+  }
+}
+
 // Hide page content until auth resolves
 document.body.style.visibility = "hidden";
 
@@ -119,6 +177,10 @@ void loadDeviceAlertsModule().then((module) => {
 }).catch((error) => {
   console.warn("Device alerts UI update skipped:", error);
 });
+
+// Start the optional announcements module load early. A blocked/failed load
+// is caught inside loadFamilyPostsModule() and must never stop the portal.
+void loadFamilyPostsModule();
 
 // Guard: wait for auth state
 onAuthStateChanged(auth, async (user) => {
@@ -140,7 +202,17 @@ onAuthStateChanged(auth, async (user) => {
   await loadSettings();
   await loadStudents();
   startTodayRefreshTimer();
+  if (students.length > 0 && location.hash !== "#announcements") {
+    void refreshAnnouncements();
+  }
   void refreshPushState(currentUser);
+});
+
+// Open the deep-linked announcements tab if the hash changes while loaded.
+window.addEventListener("hashchange", () => {
+  if (location.hash === "#announcements" && !tabNav.hidden) {
+    switchTab("announcements");
+  }
 });
 
 // Sign out handler
@@ -522,6 +594,11 @@ async function loadStudents() {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
+    // Deep link from a post push notification (/parent.html#announcements).
+    if (location.hash === "#announcements") {
+      switchTab("announcements");
+    }
+
     // Set up month navigation
     prevMonthBtn.addEventListener("click", () => navigateMonth(-1));
     nextMonthBtn.addEventListener("click", () => navigateMonth(1));
@@ -562,6 +639,10 @@ function switchTab(tabName) {
   Object.entries(tabPanels).forEach(([key, panel]) => {
     panel.hidden = key !== tabName;
   });
+
+  if (tabName === "announcements") {
+    void refreshAnnouncements({ markSeen: true });
+  }
 }
 
 function navigateMonth(delta) {

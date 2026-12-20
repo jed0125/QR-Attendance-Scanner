@@ -43,6 +43,7 @@ const APP_SHELL_URLS = [
   "/js/device-alerts.js",
   "/js/school-calendar.js",
   "/js/alert-events.js",
+  "/js/family-posts.js",
   "/js/auth-guard.js",
   "/js/nav.js",
   "/js/brand.js",
@@ -135,11 +136,13 @@ function notificationContentFromPayload(payload) {
   const title = notification.title || data.title || "School attendance update";
   const body = notification.body || data.body || "Open the parent portal for details.";
   const icon = notification.icon || data.icon || DEFAULT_NOTIFICATION_ICON;
-  return { title, body, icon };
+  const isPost = data.kind === "post";
+  const url = isPost ? PARENT_PORTAL_URL + "#announcements" : PARENT_PORTAL_URL;
+  return { title, body, icon, url, isPost };
 }
 
 messaging.onBackgroundMessage(async (payload) => {
-  const { title, body, icon } = notificationContentFromPayload(payload);
+  const { title, body, icon, url, isPost } = notificationContentFromPayload(payload);
 
   // If the push carried a `notification` block, the compat SDK auto-displays
   // its own copy (with a click handler that would open the site root). Close
@@ -158,8 +161,8 @@ messaging.onBackgroundMessage(async (payload) => {
     body,
     icon,
     badge: DEFAULT_NOTIFICATION_ICON,
-    tag: "parent-portal-attendance",
-    data: { url: PARENT_PORTAL_URL }
+    tag: isPost ? "parent-portal-post" : "parent-portal-attendance",
+    data: { url }
   });
 });
 
@@ -176,9 +179,13 @@ self.addEventListener("notificationclick", (event) => {
       try {
         const clientUrl = new URL(client.url);
         if (clientUrl.origin === self.location.origin
-          && clientUrl.pathname === new URL(targetUrl).pathname
-          && "focus" in client) {
-          return client.focus();
+          && clientUrl.pathname === new URL(targetUrl).pathname) {
+          const targetHash = new URL(targetUrl).hash;
+          if (targetHash && typeof client.navigate === "function") {
+            const navigated = await client.navigate(targetUrl);
+            if (navigated && "focus" in navigated) return navigated.focus();
+          }
+          if ("focus" in client) return client.focus();
         }
       } catch (error) {
         // Ignore malformed client URLs.

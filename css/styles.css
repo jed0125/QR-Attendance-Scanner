@@ -5503,3 +5503,184 @@ body.page-scanner {
 .parent-install-button[hidden] {
   display: none;
 }
+
+/* ----- School announcements (posts) ----- */
+.tab-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-danger);
+  color: var(--color-white);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab-unread-badge[hidden] {
+  display: none;
+}
+
+.parent-post-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.parent-post-item {
+  padding: 18px 20px;
+}
+
+.parent-post-title {
+  margin: 0 0 6px;
+  color: var(--color-ink);
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.parent-post-body {
+  margin: 0 0 10px;
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.parent-post-time {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.posts-shell {
+  max-width: 860px;
+}
+
+.posts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.posts-audience-group {
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+
+.posts-audience-group legend {
+  margin-bottom: 8px;
+  color: var(--color-ink);
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+
+.posts-counter {
+  margin: 4px 0 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.posts-email-toggle {
+  margin: 4px 0 12px;
+  border-bottom: 0;
+  font-weight: 600;
+}
+
+.posts-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.posts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.posts-list-item {
+  padding: 16px 18px;
+  box-shadow: none;
+  border: 1px solid var(--color-border);
+}
+
+.posts-list-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.posts-list-item__title {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.posts-list-item__meta,
+.posts-list-item__counts {
+  margin: 0 0 6px;
+  color: var(--color-text-muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.posts-list-item__body {
+  margin: 0 0 10px;
+  color: var(--color-ink);
+  font-size: 0.9rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.posts-resume-button {
+  margin-top: 4px;
+}
+
+.posts-status-badge--sent {
+  background: var(--color-green-chip-bg);
+  color: var(--color-green-chip-text);
+}
+
+.posts-status-badge--failed {
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+
+.posts-status-badge--sending {
+  background: #E3ECF8;
+  color: #1F4E8C;
+}
+
+@media (max-width: 540px) {
+  .posts-form-actions {
+    flex-direction: column;
+  }
+
+  .posts-form-actions .btn {
+    width: 100%;
+  }
+
+  .posts-list-item__head {
+    align-items: flex-start;
+  }
+}
