@@ -20,3 +20,4 @@ tests/*.mjs
 # Verification/final check artifacts
 VERIFY*
 FINAL-CHECK*.firebase/
+.firebase/
