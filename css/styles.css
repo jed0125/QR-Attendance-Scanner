@@ -3905,11 +3905,17 @@ body.page-scanner {
 
 .parent-tabs {
   display: flex;
-  width: 100%;
-  max-width: 100%;
+  flex-wrap: nowrap;
+  justify-content: center;
+  align-items: stretch;
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(720px, calc(100vw - 32px));
+  max-width: none;
   margin: 0 0 18px;
   padding: 5px;
-  gap: 4px;
+  gap: 6px;
   border: 1px solid var(--color-border);
   border-radius: 16px;
   background: var(--color-white);
@@ -3917,13 +3923,16 @@ body.page-scanner {
 }
 
 .parent-tabs .tab-button {
-  flex: 1 1 0;
+  flex: 0 0 auto;
   min-width: 0;
   min-height: 48px;
-  padding: 10px 12px;
+  padding: 10px 16px;
   border-radius: 12px;
   color: var(--color-text-muted);
   font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-align: center;
 }
 
 .parent-tabs .tab-button.active,
@@ -5001,8 +5010,19 @@ body.page-scanner {
   background: var(--color-cream);
 }
 
+.page-privacy .site-header--light .site-header-top {
+  align-items: center;
+}
+
 .page-privacy .site-header--light .nav-bar {
   padding-top: 4px;
+}
+
+.privacy-back {
+  flex: 0 0 auto;
+  margin-left: auto;
+  min-height: 44px;
+  white-space: nowrap;
 }
 
 .privacy-shell {
@@ -5382,12 +5402,26 @@ body.page-scanner {
 }
 
 /* ----- Parent portal: notifications & preferences ----- */
-.parent-tabs {
-  flex-wrap: wrap;
+@media (max-width: 740px) {
+  .parent-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
+  .parent-tabs .tab-button {
+    width: 100%;
+    padding: 10px 8px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
-.parent-tabs .tab-button {
-  flex: 1 1 112px;
+@media (max-width: 460px) {
+  .parent-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .parent-prefs-intro {

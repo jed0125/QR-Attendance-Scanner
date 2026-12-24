@@ -51,6 +51,38 @@
         if (footerVersionEl) {
           footerVersionEl.textContent = PRIVACY_VERSION;
         }
+
+        const backButton = document.getElementById('privacy-back');
+        if (backButton) {
+          backButton.addEventListener('click', () => {
+            let previousPageIsSameSite = false;
+            const nav = window.navigation;
+            if (nav && typeof nav.entries === 'function') {
+              const entries = nav.entries();
+              const previousEntry = nav.currentEntry
+                ? entries.find(entry => entry.index === nav.currentEntry.index - 1)
+                : null;
+              if (previousEntry && previousEntry.url) {
+                try {
+                  previousPageIsSameSite = new URL(previousEntry.url).origin === window.location.origin;
+                } catch {
+                  previousPageIsSameSite = false;
+                }
+              }
+            } else if (document.referrer) {
+              try {
+                previousPageIsSameSite = new URL(document.referrer).origin === window.location.origin && window.history.length > 1;
+              } catch {
+                previousPageIsSameSite = false;
+              }
+            }
+            if (previousPageIsSameSite) {
+              window.history.back();
+            } else {
+              window.location.href = 'index.html';
+            }
+          });
+        }
       });
     </script>
   </head>
@@ -66,12 +98,7 @@
               <h1 class="page-title">Privacy Notice</h1>
             </div>
           </div>
-          <nav class="nav-bar" aria-label="Main navigation">
-            <a href="index.html" class="nav-link">Home</a>
-            <a href="login.html" class="nav-link">Staff Login</a>
-            <a href="parent-login.html" class="nav-link">Parent Login</a>
-            <a href="privacy.html" class="nav-link active" aria-current="page">Privacy</a>
-          </nav>
+          <button type="button" class="btn btn-secondary btn-sm privacy-back" id="privacy-back">Back</button>
         </div>
       </div>
     </header>
