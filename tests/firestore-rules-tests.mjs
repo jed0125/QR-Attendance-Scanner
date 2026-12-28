@@ -20,12 +20,32 @@ const rules = readFileSync(join(root, "firestore.rules"), "utf8");
 // Extract the students create rule block
 const createMatch = rules.match(/allow create: if request\.auth == null([\s\S]*?);/);
 assert(createMatch !== null, "students create rule found");
+assert(/allow create: if request\.auth == null/.test(rules),
+  "students create rule requires an unauthenticated request");
+assert(!/allow create: if request\.auth != null/.test(rules),
+  "students create rule no longer requires authentication");
 
 if (createMatch) {
   const rule = createMatch[0];
 
-  // 1. The rule still requires request.auth == null
+  // 1. The create rule is public again and only accepts Gmail/Yahoo guardian emails
   assert(rule.includes("request.auth == null"), "create rule requires request.auth == null");
+  assert(!rule.includes("request.auth != null"), "create rule does not require authentication");
+  assert(!rule.includes("email_verified"), "create rule has no email_verified requirement");
+  assert(!rule.includes("request.auth.token"), "create rule does not read auth token claims");
+  const emailRuleMatch = rule.match(/request\.resource\.data\.guardianEmail\.matches\("([^"]+)"\)/);
+  assert(emailRuleMatch !== null, "guardianEmail regex rule found");
+  const emailPattern = emailRuleMatch ? emailRuleMatch[1].replace(/\\/g, "") : "";
+  assert(emailPattern.includes("@(gmail.com|yahoo.com|yahoo.com.ph)$"),
+    "guardianEmail regex allows only Gmail and Yahoo domains");
+  assert(emailPattern.startsWith("^[a-z0-9."), "guardianEmail regex local part is lowercase only");
+  assert(!/A-Z/.test(emailPattern), "guardianEmail regex accepts no uppercase letters");
+  assert(
+    rule.includes("request.resource.data.guardianEmail == request.resource.data.guardianEmail.lower()"),
+    "create rule still requires lowercase guardianEmail on the student record"
+  );
+  assert(rule.includes("request.resource.data.guardianEmail.size() < 254"),
+    "create rule still caps guardianEmail length");
 
   // 2. The rule still requires approved == false
   assert(rule.includes("approved == false"), "create rule requires approved == false");

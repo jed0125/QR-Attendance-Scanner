@@ -5,6 +5,14 @@ import {
   signInWithEmailLink
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import { app } from "./firebase-config.js";
+import {
+  getEmailTypoSuggestion,
+  GUARDIAN_EMAIL_DOMAIN_ERROR,
+  isAllowedGuardianEmail,
+  isValidEmail,
+  normalizeEmail,
+  validateGuardianEmail
+} from "./email-validation.js";
 
 const auth = getAuth(app);
 const form = document.querySelector("#login-form");
@@ -13,6 +21,7 @@ const resendButton = document.querySelector("#resend-button");
 const formMessage = document.querySelector("#form-message");
 const emailInput = document.querySelector("#email");
 const emailError = document.querySelector("#email-error");
+const emailWarning = document.querySelector("#email-warning");
 const storageKey = "schoolAttendance.parentSignInEmail";
 const cooldownMs = 60_000;
 
@@ -29,8 +38,12 @@ function showMessage(message, isError = true) {
   formMessage.style.color = isError ? "#b42318" : "#28745e";
 }
 
-function validEmail(email) {
-  return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(email);
+function updateEmailWarning() {
+  const email = normalizeEmail(emailInput.value);
+  const suggestion = email ? getEmailTypoSuggestion(email) : "";
+  emailWarning.textContent = suggestion
+    ? `Did you mean ${suggestion}? Check the spelling of the email address.`
+    : "";
 }
 
 function startCooldown() {
@@ -64,17 +77,13 @@ function setSending(isSending) {
 }
 
 async function sendLoginLink() {
-  const email = emailInput.value.trim().toLowerCase();
+  const email = normalizeEmail(emailInput.value);
   setEmailError("");
   showMessage("");
 
-  if (!email) {
-    setEmailError("Enter your email address.");
-    emailInput.focus();
-    return;
-  }
-  if (!validEmail(email)) {
-    setEmailError("Enter a valid email address.");
+  const emailError = validateGuardianEmail(email, "Enter your email address.");
+  if (emailError) {
+    setEmailError(emailError);
     emailInput.focus();
     return;
   }
@@ -97,13 +106,15 @@ async function sendLoginLink() {
     console.error("Unable to send parent sign-in link:", error);
     let message = "Unable to send a sign-in link right now. Please try again.";
     if (error.code === "auth/invalid-email") {
-      message = "Enter a valid email address.";
+      message = "Enter a valid email address, like name@gmail.com.";
       setEmailError(message);
     } else if (error.code === "auth/too-many-requests") {
       message = "Too many requests. Please wait before trying again.";
       startCooldown();
     } else if (error.code === "auth/network-request-failed") {
       message = "Network error. Check your connection and try again.";
+    } else if (error.code === "auth/operation-not-allowed") {
+      message = "Email link sign-in is not enabled for this project. Ask the school administrator to enable it in Firebase.";
     }
     showMessage(message);
   } finally {
@@ -116,6 +127,7 @@ async function completeSignInLink() {
   submitButton.textContent = "Complete sign in";
   resendButton.hidden = false;
   emailInput.value = localStorage.getItem(storageKey) || "";
+  updateEmailWarning();
   showMessage("Enter the email address that received this sign-in link if it is not already filled in.", false);
 
   if (!emailInput.value) {
@@ -126,10 +138,11 @@ async function completeSignInLink() {
 }
 
 async function finishSignIn() {
-  const email = emailInput.value.trim().toLowerCase();
+  const email = normalizeEmail(emailInput.value);
   setEmailError("");
-  if (!email || !validEmail(email)) {
-    setEmailError(email ? "Enter a valid email address." : "Enter the email address that received this link.");
+  const emailError = validateGuardianEmail(email, "Enter the email address that received this link.");
+  if (emailError) {
+    setEmailError(emailError);
     emailInput.focus();
     return;
   }
@@ -138,7 +151,10 @@ async function finishSignIn() {
   emailInput.disabled = true;
   showMessage("Verifying your sign-in link…", false);
   try {
-    await signInWithEmailLink(auth, email, location.href);
+    const credential = await signInWithEmailLink(auth, email, location.href);
+    const user = credential.user;
+    await user.reload();
+    await user.getIdToken(true);
     localStorage.removeItem(storageKey);
     location.href = "parent.html";
   } catch (error) {
@@ -154,6 +170,8 @@ async function finishSignIn() {
       message = "This sign-in link is invalid or has already been used. Request a new link to continue.";
     } else if (error.code === "auth/network-request-failed") {
       message = "Network error while verifying the link. Check your connection and try again.";
+    } else if (error.code === "auth/operation-not-allowed") {
+      message = "Email link sign-in is not enabled for this project. Ask the school administrator to enable it in Firebase.";
     }
     showMessage(message);
     resendButton.hidden = false;
@@ -170,6 +188,23 @@ form.addEventListener("submit", async (event) => {
 });
 
 resendButton.addEventListener("click", sendLoginLink);
+
+function handleEmailEdited() {
+  const email = normalizeEmail(emailInput.value);
+  updateEmailWarning();
+  if (!email) {
+    if (emailInput.getAttribute("aria-invalid") === "true") setEmailError("");
+    return;
+  }
+  if (isValidEmail(email) && !isAllowedGuardianEmail(email)) {
+    setEmailError(GUARDIAN_EMAIL_DOMAIN_ERROR);
+  } else if (emailInput.getAttribute("aria-invalid") === "true") {
+    setEmailError("");
+  }
+}
+
+emailInput.addEventListener("input", handleEmailEdited);
+emailInput.addEventListener("change", handleEmailEdited);
 
 if (isSignInWithEmailLink(auth, location.href)) {
   await completeSignInLink();

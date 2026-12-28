@@ -114,9 +114,14 @@
               maxlength="253"
               required
               aria-required="true"
-              aria-describedby="guardian-email-error"
+              aria-describedby="guardian-email-error guardian-email-warning guardian-email-hint"
             >
             <p class="field-error" id="guardian-email-error"></p>
+            <p class="field-warning" id="guardian-email-warning" role="status" aria-live="polite"></p>
+            <p class="field-hint" id="guardian-email-hint">
+              Use a @gmail.com, @yahoo.com or @yahoo.com.ph address you check often.
+              We'll use it for attendance emails and parent portal sign-in links. No password is needed.
+            </p>
           </div>
 
           <div class="field">
@@ -156,6 +161,7 @@
             <p style="margin: 0 0 8px; font-size: 0.9375rem;">
               We collect the student name, grade and section, LRN (Learner Reference Number), guardian name, email and phone, and attendance times
               so that the school can record attendance and email the guardian when the student arrives and leaves.
+              We use the guardian email (Gmail or Yahoo only) to send attendance emails and parent portal sign-in links; no guardian password is created or stored.
               Only authorized staff and the guardian of that student can see these records.
             </p>
             <a href="privacy.html" class="footer-link">Read the full privacy notice</a>
