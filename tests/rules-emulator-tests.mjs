@@ -875,6 +875,91 @@ try {
     deleteDoc(doc(parentA, "posts", "post-1")),
     "parent cannot delete post"
   );
+
+  // --- Public student registration: unauthenticated, Gmail/Yahoo emails only ---
+  const REG_ID_A = "33333333-3333-4333-8333-333333333331";
+  const REG_ID_B = "33333333-3333-4333-8333-333333333332";
+  const REG_ID_C = "33333333-3333-4333-8333-333333333333";
+  const REG_ID_D = "33333333-3333-4333-8333-333333333334";
+  const REG_ID_E = "33333333-3333-4333-8333-333333333335";
+  const REG_ID_F = "33333333-3333-4333-8333-333333333336";
+  const REG_ID_G = "33333333-3333-4333-8333-333333333337";
+  const REG_ID_H = "33333333-3333-4333-8333-333333333338";
+  const REG_ID_I = "33333333-3333-4333-8333-333333333339";
+  const REG_ID_J = "33333333-3333-4333-8333-333333333340";
+  const REG_ID_K = "33333333-3333-4333-8333-333333333341";
+  const REG_ID_L = "33333333-3333-4333-8333-333333333342";
+
+  const unauthenticated = testEnv.unauthenticatedContext().firestore();
+  const signedInGuardian = testEnv.authenticatedContext("guardian-new", {
+    email: "new.guardian@gmail.com",
+    email_verified: true
+  }).firestore();
+
+  const registrationPayload = (id, guardianEmail, overrides = {}) => ({
+    id,
+    studentName: "New Student",
+    guardianName: "New Guardian",
+    guardianEmail,
+    guardianPhone: "639171234567",
+    gradeSection: "Grade 7 - A",
+    lrn: "123456789012",
+    approved: false,
+    consent: true,
+    createdAt: serverTimestamp(),
+    consentVersion: "2026-12-v5",
+    status: "active",
+    ...overrides
+  });
+
+  await expectSucceeds(
+    setDoc(doc(unauthenticated, "students", REG_ID_A), registrationPayload(REG_ID_A, "new.guardian@gmail.com")),
+    "unauthenticated visitor can register with a Gmail guardian email"
+  );
+  await expectSucceeds(
+    setDoc(doc(unauthenticated, "students", REG_ID_B), registrationPayload(REG_ID_B, "new.guardian@yahoo.com")),
+    "unauthenticated visitor can register with a Yahoo guardian email"
+  );
+  await expectSucceeds(
+    setDoc(doc(unauthenticated, "students", REG_ID_C), registrationPayload(REG_ID_C, "new.guardian@yahoo.com.ph")),
+    "unauthenticated visitor can register with a Yahoo Philippines guardian email"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_D), registrationPayload(REG_ID_D, "new.guardian@example.com")),
+    "unauthenticated visitor cannot register with an example.com guardian email"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_E), registrationPayload(REG_ID_E, "new.guardian@hotmail.com")),
+    "unauthenticated visitor cannot register with a hotmail.com guardian email"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_F), registrationPayload(REG_ID_F, "new.guardian@gmail.com.evil")),
+    "guardianEmail must end exactly with an accepted domain (gmail.com.evil rejected)"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_G), registrationPayload(REG_ID_G, "New.Guardian@Gmail.com")),
+    "guardianEmail must still be stored lowercase"
+  );
+  await expectFails(
+    setDoc(doc(signedInGuardian, "students", REG_ID_H), registrationPayload(REG_ID_H, "new.guardian@gmail.com")),
+    "signed-in guardian cannot use the public create rule"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_I), registrationPayload(REG_ID_I, "new.guardian@gmail.com", { approved: true })),
+    "public registration still cannot bypass approved == false"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_J), registrationPayload(REG_ID_J, "new.guardian@gmail.com", { lrn: "12345" })),
+    "public registration still cannot bypass LRN validation"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_K), registrationPayload(REG_ID_K, "new.guardian@yahoo.com.ph.evil")),
+    "guardianEmail must end exactly with an accepted domain (yahoo.com.ph.evil rejected)"
+  );
+  await expectFails(
+    setDoc(doc(unauthenticated, "students", REG_ID_L), registrationPayload(REG_ID_L, "new.guardian@yahoo.com.ph", { consent: false })),
+    "public registration still requires consent == true"
+  );
 } finally {
   await testEnv.cleanup();
 }

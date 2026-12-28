@@ -675,6 +675,17 @@ input:focus {
   min-width: 0;
 }
 
+.field-warning {
+  margin: 6px 0 0;
+  color: var(--color-amber-text);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.field-warning:empty {
+  display: none;
+}
+
 /* Consent Box */
 .consent-card {
   border: 1px solid var(--color-border);

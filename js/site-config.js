@@ -18,7 +18,7 @@ export const DPO_NAME = "[DPO NAME]"; // TODO-SCHOOL-CONFIRM: school or DPO must
 export const DPO_EMAIL = "[dpo@school.domain]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const BREACH_CONTACT = "[BREACH CONTACT]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm
 export const RETENTION_NOTE = "[RETENTION NOTE]"; // TODO-SCHOOL-CONFIRM: school or DPO must confirm. How long personal data is kept (e.g., "3 years" or "Until student graduates")
-export const PRIVACY_VERSION = "2026-12-v2"; // YYYY-MM-vX
+export const PRIVACY_VERSION = "2026-12-v5"; // YYYY-MM-vX
 
 // Firebase Cloud Messaging Web Push certificate public key (VAPID).
 // Get it from Firebase Console: Project settings -> Cloud Messaging ->
@@ -47,17 +47,20 @@ export const PRIVACY_NOTICE = [
   "- Student name, grade and section",
   "- LRN (Learner Reference Number) — a 12-digit national ID assigned by the Department of Education",
   "- Guardian name, email, and phone number",
+  "- Guardian email address (Gmail or Yahoo only) and parent portal authentication handled by Google Firebase Authentication",
   "- Attendance logs (time‑in/out events)",
   "- Email notification records",
+  "- Account emails (such as parent portal email sign-in link messages)",
   "- QR UUID (random identifier, no personal data)",
   "",
   "Why we collect it:",
   "- To monitor student attendance and notify guardians via email.",
   "- To uniquely identify students across the Philippine basic education system using the LRN.",
+  "- To send attendance emails, secure the parent portal with one-time email links, and let the guardian sign in and manage notification preferences.",
   "",
   "Who can see it:",
   "- Authorized staff (admin and teacher roles) for attendance management.",
-  "- The guardian of the student (verified by guardianEmail).",
+  "- The guardian of the student who signs in to the parent portal with an email sign-in link sent to the guardian email on file. Authentication is handled by Google Firebase Authentication; school staff cannot see sign-in links. No guardian passwords are collected, chosen, or stored.",
   "",
   "Where it is stored:",
   "- Google Firebase and Google services.",
@@ -72,7 +75,8 @@ export const PRIVACY_NOTICE = [
   "- File a complaint with the National Privacy Commission (NPC) at https://npc.gov.ph.",
   "",
   "Email notifications:",
-  "- Emails are sent through Gmail from " + SENDER_EMAIL + "."
+  "- Attendance emails are sent through Gmail from " + SENDER_EMAIL + ".",
+  "- Account emails such as parent portal sign-in links are sent through Google Firebase Authentication."
 ];
 
 /**

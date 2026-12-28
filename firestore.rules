@@ -72,7 +72,8 @@ service cloud.firestore {
         && prefs.earlyDeparture is bool;
     }
 
-    // Students collection — Phase 1 public registration remains available to unauthenticated visitors.
+    // Students collection — public registration remains available to unauthenticated visitors.
+    // Guardian emails must be lowercase and use an accepted Gmail or Yahoo domain.
     // Signed-in parents cannot use the public create rule to write student records.
     // Phase 6A: gradeSection and guardianPhone are now required.
     // Phase 7: consentVersion is now optional, so existing students without it remain valid.
@@ -115,7 +116,7 @@ service cloud.firestore {
         && request.resource.data.guardianName.size() <= 100
         && request.resource.data.guardianEmail is string
         && request.resource.data.guardianEmail.size() < 254
-        && request.resource.data.guardianEmail.matches("^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$")
+        && request.resource.data.guardianEmail.matches("^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(gmail\\.com|yahoo\\.com|yahoo\\.com\\.ph)$")
         && request.resource.data.guardianEmail == request.resource.data.guardianEmail.lower()
         && request.resource.data.guardianPhone is string
         && request.resource.data.guardianPhone.matches('^639[0-9]{9}$')

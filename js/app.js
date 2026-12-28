@@ -10,6 +10,14 @@ import {
   maskEmail,
   normalizePhoneForStorage
 } from "./site-config.js";
+import {
+  getEmailTypoSuggestion,
+  GUARDIAN_EMAIL_DOMAIN_ERROR,
+  isAllowedGuardianEmail,
+  isValidEmail,
+  normalizeEmail,
+  validateGuardianEmail
+} from "./email-validation.js";
 import { buildPublicHeader, createLogoImage } from "./brand.js";
 import { loadLogoImage, renderQrCode, roundedRect } from "./qr-card.js";
 
@@ -28,6 +36,7 @@ const form = document.querySelector("#registration-form");
 const submitButton = document.querySelector("#submit-button");
 const formMessage = document.querySelector("#form-message");
 const gradeSelect = document.querySelector("#grade");
+const emailWarning = document.querySelector("#guardian-email-warning");
 
 // DOM Elements - Step 2
 const step2Title = document.querySelector("#step2-title");
@@ -88,6 +97,14 @@ function setFieldError(field, message) {
   field.input.setAttribute("aria-describedby", field.error.id);
 }
 
+function refreshEmailWarning() {
+  const email = normalizeEmail(fields.guardianEmail.input.value);
+  const suggestion = email ? getEmailTypoSuggestion(email) : "";
+  emailWarning.textContent = suggestion
+    ? `Did you mean ${suggestion}? Check the spelling of the email address.`
+    : "";
+}
+
 function validateName(value, label) {
   const name = value.trim();
   if (name.length === 0) {
@@ -102,7 +119,7 @@ function validateName(value, label) {
 function validateForm() {
   const student = validateName(fields.studentName.input.value, "Student full name");
   const guardian = validateName(fields.guardianName.input.value, "Parent / guardian name");
-  const email = fields.guardianEmail.input.value.trim().toLowerCase();
+  const email = normalizeEmail(fields.guardianEmail.input.value);
   const phone = normalizePhoneForStorage(fields.guardianPhone.input.value);
   const grade = fields.grade.input.value;
   const section = fields.section.input.value.trim();
@@ -145,13 +162,7 @@ function validateForm() {
   }
   setFieldError(fields.lrn, lrnError);
 
-  let emailError = "";
-  if (email.length === 0) {
-    emailError = "Guardian email is required.";
-  } else if (!(email.length < 254
-    && /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(email))) {
-    emailError = "Enter a valid email address under 254 characters.";
-  }
+  const emailError = validateGuardianEmail(email);
   setFieldError(fields.guardianEmail, emailError);
 
   setFieldError(fields.guardianPhone, phone.error);
@@ -247,6 +258,7 @@ function resetForm() {
   submitButton.textContent = "Create my QR code →";
   formMessage.textContent = "";
   resultMessage.textContent = "";
+  refreshEmailWarning();
   downloadButton.disabled = false;
   printButton.disabled = false;
   savedStudentId = null;
@@ -540,7 +552,22 @@ printButton.addEventListener("click", () => {
   window.print();
 });
 
+function handleGuardianEmailEdited() {
+  const email = normalizeEmail(fields.guardianEmail.input.value);
+  refreshEmailWarning();
+  if (!email) return;
+  if (isValidEmail(email) && !isAllowedGuardianEmail(email)) {
+    setFieldError(fields.guardianEmail, GUARDIAN_EMAIL_DOMAIN_ERROR);
+  } else if (fields.guardianEmail.input.getAttribute("aria-invalid") === "true") {
+    setFieldError(fields.guardianEmail, "");
+  }
+}
+
+fields.guardianEmail.input.addEventListener("input", handleGuardianEmailEdited);
+fields.guardianEmail.input.addEventListener("change", handleGuardianEmailEdited);
+
 registerAnotherButton.addEventListener("click", resetForm);
 
 // Initialize on load
 populateGradeSections();
+refreshEmailWarning();

@@ -32,7 +32,7 @@
     <main class="login-shell">
       <section class="card login-card" aria-labelledby="login-heading">
         <h2 id="login-heading" class="login-card__title">Parent access</h2>
-        <p class="login-card__subtitle">Enter the email your school has on file. We will send you a one-time login link.</p>
+        <p class="login-card__subtitle">Enter the Gmail or Yahoo email your school has on file. We will send you a one-time login link.</p>
 
         <form id="login-form" novalidate>
           <div class="field">
@@ -44,10 +44,11 @@
               autocomplete="email"
               maxlength="253"
               required
-              placeholder="e.g., guardian@example.com"
-              aria-describedby="email-error email-hint"
+              placeholder="e.g., guardian@gmail.com"
+              aria-describedby="email-error email-warning email-hint"
             >
-            <p class="field-hint" id="email-hint">We'll send a secure, password-free sign-in link.</p>
+            <p class="field-hint" id="email-hint">We accept @gmail.com, @yahoo.com and @yahoo.com.ph addresses. We'll send a secure, password-free sign-in link.</p>
+            <p class="field-warning" id="email-warning" role="status" aria-live="polite"></p>
             <p class="field-error" id="email-error"></p>
           </div>
 
